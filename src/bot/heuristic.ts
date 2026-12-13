@@ -20,7 +20,7 @@ export function monFromSet(set: PokemonSet): MonView {
   const maxhp = sp.baseStats.hp + (set.evs?.hp ?? 0) + 75;
   return { species: sp.name, speciesId: sp.id, types: sp.types, hp: maxhp, maxhp, hpPct: 1, status: '', boosts: {},
     stats, item: set.item, ability: set.ability, moves: set.moves.map((m) => dex.toID(m)), fainted: false, position: -1,
-    isMega: false, protectedLastTurn: false, set };
+    isMega: false, protectedLastTurn: false, set, activeTurns: 0 };
 }
 
 function speed(m: MonView, tailwind: boolean): number {
@@ -32,6 +32,29 @@ function speed(m: MonView, tailwind: boolean): number {
 }
 
 const avg = (r: { min: number; max: number }) => (r.min + r.max) / 2;
+
+const WEATHER_OR_TERRAIN_ABILITIES = new Set(['drought', 'drizzle', 'sandstream', 'snowwarning', 'electricsurge', 'psychicsurge', 'grassysurge', 'mistysurge']);
+
+/** How much a Pokémon gains from Mega Evolving with this item: stat total gained, plus extra for a weather/terrain ability. 0 = cannot. */
+export function megaValue(species: string, item: string): number {
+  const it = dex.items.get(item);
+  if (!it.exists || !it.megaStone) return 0;
+  const base = dex.species.get(species);
+  const megaName = typeof it.megaStone === 'string' ? it.megaStone : (it.megaStone as Record<string, string>)[base.name];
+  const mega = megaName ? dex.species.get(megaName) : null;
+  if (!mega?.exists) return 0;
+  const bst = (s: typeof base) => (Object.values(s.baseStats) as number[]).reduce((a, b) => a + b, 0);
+  return bst(mega) - bst(base) + (WEATHER_OR_TERRAIN_ABILITIES.has(dex.toID(mega.abilities[0])) ? 60 : 0) + 1;
+}
+
+/** Moves that are certain to fail right now. */
+function willFail(id: string, me: MonView, view: BattleView): boolean {
+  if (id === 'steelroller' && !view.terrain) return true;
+  if ((id === 'fakeout' || id === 'firstimpression' || id === 'matblock') && me.activeTurns > 0) return true;
+  if (id === 'auroraveil' && view.weather !== 'snowscape' && view.weather !== 'hail' && view.weather !== 'snow') return true;
+  if ((id === 'sleeptalk' || id === 'snore') && me.status !== 'slp') return true;
+  return false;
+}
 
 /** A fast rule-based doubles player. See the plan's Task 4 for the rules it follows. */
 export class HeuristicBot implements Bot {
@@ -56,10 +79,20 @@ export class HeuristicBot implements Bot {
       const me = view.me.active[slot];
       if (!me || a.commanding) return 'pass';
       const c = this.chooseSlot(a, slot, me, view, req, switchedTo);
-      if (c.startsWith('move') && a.canMegaEvo && !megaUsed) { megaUsed = true; return c + ' mega'; }
+      if (c.startsWith('move') && a.canMegaEvo && !megaUsed && this.megaAllowed(req, slot)) { megaUsed = true; return c + ' mega'; }
       return c;
     });
     return parts.join(', ');
+  }
+
+  /** Only one Mega per battle: save it for the brought Pokémon whose Mega gains most, unless that one has fainted. */
+  private megaAllowed(req: AnyObject, slot: number): boolean {
+    const side = req.side.pokemon as AnyObject[];
+    const value = (p: AnyObject) => megaValue(p.details.split(',')[0], p.item);
+    const candidates = side.filter((p) => value(p) > 0 && !p.condition.endsWith(' fnt'));
+    if (!candidates.length) return true;
+    const best = candidates.reduce((x, y) => (value(y) > value(x) ? y : x));
+    return best.ident === side.filter((p) => p.active)[slot]?.ident;
   }
 
   private threatenedBy(me: MonView, view: BattleView): boolean {
@@ -86,6 +119,7 @@ export class HeuristicBot implements Bot {
       if (m.disabled) return;
       const id: string = m.id, n = i + 1;
       const move = dex.moves.get(id);
+      if (willFail(id, me, view)) return;
       if (PROTECT.has(id)) { consider(threatened && !me.protectedLastTurn ? 1000 : -1, `move ${n}`); return; }
       if (move.category === 'Status') {
         let s = 0.05;

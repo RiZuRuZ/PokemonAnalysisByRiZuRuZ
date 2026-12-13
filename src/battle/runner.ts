@@ -44,9 +44,21 @@ export function runBattleSync(a: PokemonSet[], b: PokemonSet[], botA: Bot, botB:
   if (!battle.ended && !capped) capped = true;
   const result: 1 | 0 | 0.5 = capped || !battle.winner ? 0.5 : battle.winner === 'A' ? 1 : 0;
   const out: BattleResult = { result, turns: battle.turn, choiceErrors };
-  if (opts.keepLog) out.log = battle.log.filter((l: string) => !l.startsWith('|t:|')).join('\n');
+  if (opts.keepLog) out.log = publicLog(battle.log);
   battle.destroy?.();
   return out;
 }
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
+
+/** Showdown writes `|split|pN`, then the owner's line (exact HP), then the spectators' line (HP %): keep only the last. */
+export function publicLog(lines: string[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.startsWith('|split|')) { i++; continue; }
+    if (l.startsWith('|t:|')) continue;
+    out.push(l);
+  }
+  return out.join('\n');
+}
