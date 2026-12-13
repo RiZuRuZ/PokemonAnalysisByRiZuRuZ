@@ -1,7 +1,7 @@
 import { dex, PokemonSet } from '../engine/showdown';
 import { Bot, AnyObject, NEEDS_TARGET, forcedSwitches } from '../battle/player';
 import { BattleView, MonView, StatKey } from '../battle/view';
-import { estimateDamage, isSpread } from './damage';
+import { estimateDamage, isSpreadIn, grounded } from './damage';
 
 const PROTECT = new Set(['protect', 'detect', 'spikyshield', 'kingsshield', 'banefulbunker', 'silktrap', 'burningbulwark', 'obstruct']);
 const STATS: StatKey[] = ['atk', 'def', 'spa', 'spd', 'spe'];
@@ -20,13 +20,19 @@ export function monFromSet(set: PokemonSet): MonView {
   const maxhp = sp.baseStats.hp + (set.evs?.hp ?? 0) + 75;
   return { species: sp.name, speciesId: sp.id, types: sp.types, hp: maxhp, maxhp, hpPct: 1, status: '', boosts: {},
     stats, item: set.item, ability: set.ability, moves: set.moves.map((m) => dex.toID(m)), fainted: false, position: -1,
-    isMega: false, protectedLastTurn: false, set, activeTurns: 0 };
+    isMega: false, protectedLastTurn: false, set, movesSinceSwitch: 0 };
 }
 
-function speed(m: MonView, tailwind: boolean): number {
+const WEATHER_SPEED: Record<string, string[]> = { chlorophyll: ['sunnyday', 'desolateland'], swiftswim: ['raindance', 'primordialsea'],
+  sandrush: ['sandstorm'], slushrush: ['snowscape', 'snow', 'hail'] };
+
+export function speed(m: MonView, tailwind: boolean, view?: Pick<BattleView, 'weather' | 'terrain'>): number {
   let s = Math.floor(m.stats.spe * (m.boosts.spe ? (m.boosts.spe > 0 ? (2 + m.boosts.spe) / 2 : 2 / (2 - m.boosts.spe)) : 1));
   if (m.status === 'par') s = Math.floor(s / 2);
   if (dex.toID(m.item) === 'choicescarf') s = Math.floor(s * 1.5);
+  const ab = dex.toID(m.ability);
+  if (view && WEATHER_SPEED[ab]?.includes(view.weather)) s *= 2;
+  if (view && ab === 'surgesurfer' && view.terrain === 'electricterrain') s *= 2;
   if (tailwind) s *= 2;
   return s;
 }
@@ -50,39 +56,132 @@ export function megaValue(species: string, item: string): number {
 /** Moves that are certain to fail right now. */
 function willFail(id: string, me: MonView, view: BattleView): boolean {
   if (id === 'steelroller' && !view.terrain) return true;
-  if ((id === 'fakeout' || id === 'firstimpression' || id === 'matblock') && me.activeTurns > 0) return true;
+  if ((id === 'fakeout' || id === 'firstimpression' || id === 'matblock') && me.movesSinceSwitch > 0) return true;
   if (id === 'auroraveil' && view.weather !== 'snowscape' && view.weather !== 'hail' && view.weather !== 'snow') return true;
   if ((id === 'sleeptalk' || id === 'snore') && me.status !== 'slp') return true;
   return false;
 }
 
-/** A fast rule-based doubles player. See the plan's Task 4 for the rules it follows. */
+/** What one of our Pokémon plans to do this turn; the partner reads it to combine (Fake Out + setup, Follow Me, focus fire, Helping Hand). */
+interface SlotPlan { choice: string; score: number; kind: 'attack' | 'protect' | 'setup' | 'redirect' | 'fakeout' | 'helpinghand' | 'support' | 'switch';
+  target?: number; dmg?: number; spreadDmg?: number[] }
+
+/** What a foe is expected to do: which of our slots it hits and how hard (fraction of that Pokémon's max HP). */
+interface FoeIntent { foe: number; hits: number[]; dmg: number[]; spread: boolean; fakeOut: boolean; fast: boolean[] }
+
+const SETUP = new Set(['swordsdance', 'nastyplot', 'calmmind', 'dragondance', 'quiverdance', 'bulkup', 'shellsmash', 'irondefense',
+  'coil', 'victorydance', 'tidyup', 'bellydrum', 'workup', 'growth', 'shiftgear', 'agility', 'rockpolish']);
+const REDIRECT = new Set(['followme', 'ragepowder']);
+const SLEEP = new Set(['spore', 'sleeppowder', 'hypnosis', 'yawn', 'lovelykiss', 'darkvoid']);
+const FAKE_OUT_IMMUNE = new Set(['innerfocus', 'shielddust', 'armortail', 'queenlymajesty', 'dazzling', 'psychicsurge']);
+
+/** Weather/terrain a team can set, from abilities (incl. after Mega Evolving) and moves. */
+function settersOf(set: PokemonSet): string[] {
+  const abilities = [dex.toID(set.ability)];
+  const it = dex.items.get(set.item);
+  if (it.exists && it.megaStone) {
+    const base = dex.species.get(set.species);
+    const megaName = typeof it.megaStone === 'string' ? it.megaStone : (it.megaStone as Record<string, string>)[base.name];
+    const mega = megaName ? dex.species.get(megaName) : null;
+    if (mega?.exists) abilities.push(dex.toID(mega.abilities[0]));
+  }
+  const out: string[] = [];
+  const map: Record<string, string> = { drought: 'sun', drizzle: 'rain', sandstream: 'sand', snowwarning: 'snow', psychicsurge: 'psychic',
+    electricsurge: 'electric', grassysurge: 'grassy', mistysurge: 'misty', orichalcumpulse: 'sun', hadronengine: 'electric' };
+  for (const a of abilities) if (map[a]) out.push(map[a]);
+  const moves = set.moves.map((m) => dex.toID(m));
+  if (moves.includes('sunnyday')) out.push('sun');
+  if (moves.includes('raindance')) out.push('rain');
+  if (moves.includes('trickroom')) out.push('trickroom');
+  return out;
+}
+
+/** Which setter this Pokémon benefits from, if any. */
+function abuses(set: PokemonSet): string[] {
+  const ab = dex.toID(set.ability), moves = set.moves.map((m) => dex.toID(m));
+  const types = moves.map((m) => dex.moves.get(m)).filter((m) => m.category !== 'Status').map((m) => m.type);
+  const out: string[] = [];
+  if (['chlorophyll', 'solarpower', 'protosynthesis', 'leafguard', 'flowergift'].includes(ab) || moves.includes('solarbeam') ||
+    moves.includes('solarblade') || moves.includes('hydrosteam') || types.filter((t) => t === 'Fire').length >= 1 && dex.species.get(set.species).types.includes('Fire')) out.push('sun');
+  if (['swiftswim', 'raindish', 'hydration'].includes(ab) || moves.includes('thunder') || moves.includes('hurricane') ||
+    types.includes('Water') && dex.species.get(set.species).types.includes('Water')) out.push('rain');
+  if (['sandrush', 'sandforce'].includes(ab) || dex.species.get(set.species).types.includes('Rock')) out.push('sand');
+  if (['slushrush', 'icebody', 'snowcloak'].includes(ab) || moves.includes('blizzard') || moves.includes('auroraveil')) out.push('snow');
+  if (moves.includes('expandingforce')) out.push('psychic');
+  if (moves.includes('risingvoltage') || ab === 'surgesurfer' || ab === 'quarkdrive') out.push('electric');
+  if (moves.includes('grassyglide')) out.push('grassy');
+  return out;
+}
+
+/** A rule-based doubles player that reads what the foes are likely to do and combines its two Pokémon. */
 export class HeuristicBot implements Bot {
   teamPreview(_req: AnyObject, own: PokemonSet[], foe: PokemonSet[]): string {
     const mine = own.map(monFromSet), theirs = foe.map(monFromSet);
     const field = { weather: '', terrain: '' };
-    const score = mine.map((m) => theirs.reduce((sum, f) =>
+    const cover = mine.map((m) => theirs.reduce((sum, f) =>
       sum + Math.min(1, Math.max(0, ...m.moves.map((mv) => avg(estimateDamage(m, f, mv, field, false))))), 0));
-    const pick = score.map((s, i) => [s, i]).sort((x, y) => y[0] - x[0]).slice(0, 4).map((x) => x[1]);
-    const trickRoom = own.some((s) => s.moves.some((mv) => dex.toID(mv) === 'trickroom'));
-    const bySpeed = [...pick].sort((x, y) => trickRoom ? mine[x].stats.spe - mine[y].stats.spe : mine[y].stats.spe - mine[x].stats.spe);
-    const leads = bySpeed.slice(0, 2);
+    const setters = own.map(settersOf), abusers = own.map(abuses);
+    const slow = mine.map((m) => m.stats.spe < 90);
+    const trSetters = own.filter((_s, i) => setters[i].includes('trickroom')).length;
+    const slowCount = slow.filter(Boolean).length;
+    const moves = (i: number) => own[i].moves.map((m) => dex.toID(m));
+    const synergy = own.map((_s, i) => {
+      let b = 0;
+      for (const w of abusers[i]) if (own.some((_t, j) => j !== i && setters[j].includes(w))) b += 0.8;
+      for (const w of setters[i]) if (w !== 'trickroom' && own.some((_t, j) => j !== i && abusers[j].includes(w))) b += 0.8;
+      if (setters[i].includes('trickroom') && slowCount >= 3) b += 1;
+      if (trSetters && slowCount >= 3 && slow[i]) b += 0.4;
+      if (moves(i).some((m) => m === 'fakeout' || REDIRECT.has(m) || m === 'tailwind')) b += 0.5;
+      if (dex.toID(own[i].ability) === 'intimidate') b += 0.4;
+      return b;
+    });
+    const score = cover.map((c, i) => c + synergy[i]);
+    let pick = score.map((s, i) => [s, i]).sort((x, y) => y[0] - x[0]).slice(0, 4).map((x) => x[1]);
+    // an abuser without its setter is wasted: bring the setter instead of the weakest unrelated pick
+    for (const i of [...pick]) for (const w of abusers[i]) {
+      if (pick.some((j) => setters[j].includes(w))) continue;
+      const setter = own.findIndex((_t, j) => setters[j].includes(w) && !pick.includes(j));
+      if (setter < 0) continue;
+      const drop = [...pick].filter((j) => j !== i && !abusers[j].includes(w)).sort((x, y) => score[x] - score[y])[0];
+      if (drop !== undefined && score[setter] > score[drop] - 1.5) pick = pick.map((j) => (j === drop ? setter : j));
+    }
+    const lead = (i: number) => {
+      const mv = moves(i);
+      let v = mine[i].stats.spe / 400;
+      if (mv.includes('fakeout')) v += 1;
+      if (mv.includes('tailwind')) v += 0.9;
+      if (mv.includes('trickroom') && slowCount >= 3) v += 1.2;
+      if (mv.some((m) => REDIRECT.has(m))) v += 0.7;
+      if (setters[i].some((w) => w !== 'trickroom' && pick.some((j) => j !== i && abusers[j].includes(w)))) v += 1.1;
+      if (dex.toID(own[i].ability) === 'intimidate') v += 0.4;
+      return v + cover[i] / 4;
+    };
+    const leads = [...pick].sort((x, y) => lead(y) - lead(x)).slice(0, 2);
     const order = [...leads, ...pick.filter((i) => !leads.includes(i))];
     return 'team ' + order.map((i) => i + 1).join('');
   }
 
   choose(req: AnyObject, view: BattleView): string {
     if (req.forceSwitch) return forcedSwitches(req, (opts) => this.bestSwitch(opts, req, view));
-    let megaUsed = false;
+    const active = req.active as AnyObject[];
+    const sideActive = (req.side.pokemon as AnyObject[]).filter((p) => p.active);
+    // Tatsugiri inside Dondozo (Commander) cannot act: Showdown flags it on the side list, not on req.active
+    const live = (slot: number) => !!view.me.active[slot] && !active[slot]?.commanding && !sideActive[slot]?.commanding;
+    // pass 1: each slot alone; pass 2: each slot knowing what the partner plans
+    const solo = active.map((a, slot) => (live(slot) ? this.chooseSlot(a, slot, view, req, new Set(), null) : null));
     const switchedTo = new Set<number>();
-    const parts = (req.active as AnyObject[]).map((a, slot) => {
-      const me = view.me.active[slot];
-      if (!me || a.commanding) return 'pass';
-      const c = this.chooseSlot(a, slot, me, view, req, switchedTo);
-      if (c.startsWith('move') && a.canMegaEvo && !megaUsed && this.megaAllowed(req, slot)) { megaUsed = true; return c + ' mega'; }
-      return c;
+    const plans: (SlotPlan | null)[] = [];
+    active.forEach((a, slot) => {
+      if (!live(slot)) { plans.push(null); return; }
+      const partner = slot === 0 ? solo[1] : plans[0];
+      plans.push(this.chooseSlot(a, slot, view, req, switchedTo, partner));
     });
-    return parts.join(', ');
+    let megaUsed = false;
+    return plans.map((p, slot) => {
+      if (!p) return 'pass';
+      if (p.choice.startsWith('move') && active[slot].canMegaEvo && !megaUsed && this.megaAllowed(req, slot)) { megaUsed = true; return p.choice + ' mega'; }
+      return p.choice;
+    }).join(', ');
   }
 
   /** Only one Mega per battle: save it for the brought Pokémon whose Mega gains most, unless that one has fainted. */
@@ -95,95 +194,275 @@ export class HeuristicBot implements Bot {
     return best.ident === side.filter((p) => p.active)[slot]?.ident;
   }
 
-  private threatenedBy(me: MonView, view: BattleView): boolean {
-    const mySpeed = speed(me, view.me.tailwind);
-    return view.foe.active.some((f) => {
-      if (!f) return false;
-      const faster = view.trickRoom ? speed(f, view.foe.tailwind) < mySpeed : speed(f, view.foe.tailwind) > mySpeed;
-      if (!faster) return false;
-      const worst = Math.max(0, ...f.moves.map((mv) => estimateDamage(f, me, mv, view, isSpread(mv), view.me).max));
-      return worst >= me.hpPct;
+  /** For each foe: the move it most likely uses and whom it hits (it picks the biggest damage, KOs first). */
+  private foeIntents(view: BattleView): FoeIntent[] {
+    const out: FoeIntent[] = [];
+    const mine = view.me.active;
+    view.foe.active.forEach((f, fi) => {
+      if (!f) return;
+      let best = { v: -1, hits: [] as number[], dmg: [0, 0], spread: false, fakeOut: false };
+      for (const mv of f.moves) {
+        const move = dex.moves.get(mv);
+        if (move.category === 'Status' || willFail(mv, f, { ...view, me: view.foe, foe: view.me })) continue;
+        const spread = isSpreadIn(mv, view, f);
+        const targets = mine.map((m) => !!m);
+        const liveCount = targets.filter(Boolean).length;
+        const dmg = mine.map((m) => (m ? Math.min(avg(estimateDamage(f, m, mv, view, spread && liveCount > 1, view.me)), m.hpPct) : 0));
+        // a knock-out is worth a lot however little HP is left
+        const val = (i: number) => (mine[i] ? dmg[i] + (dmg[i] >= mine[i]!.hpPct ? 0.5 : 0) : 0);
+        if (spread) {
+          const v = val(0) + val(1);
+          if (v > best.v) best = { v, hits: [0, 1].filter((i) => mine[i]), dmg, spread: true, fakeOut: false };
+        } else {
+          for (const i of [0, 1]) if (mine[i] && val(i) > best.v) {
+            const d = [0, 0]; d[i] = dmg[i];
+            best = { v: val(i), hits: [i], dmg: d, spread: false, fakeOut: mv === 'fakeout' };
+          }
+        }
+      }
+      if (best.v < 0) return;
+      const fs = speed(f, view.foe.tailwind, view);
+      const fast = mine.map((m) => (m ? (view.trickRoom ? fs < speed(m, view.me.tailwind, view) : fs > speed(m, view.me.tailwind, view)) : false));
+      out.push({ foe: fi, hits: best.hits, dmg: best.dmg, spread: best.spread, fakeOut: best.fakeOut, fast });
     });
+    return out;
   }
 
-  private chooseSlot(a: AnyObject, slot: number, me: MonView, view: BattleView, req: AnyObject, switchedTo: Set<number>): string {
+  /** How dangerous a foe is: the most damage it can do to our side this turn (0..~2). */
+  private threat(f: MonView, view: BattleView): number {
+    return Math.max(0, ...f.moves.map((mv) => view.me.active.reduce((s, m) =>
+      s + (m ? Math.min(avg(estimateDamage(f, m, mv, view, isSpreadIn(mv, view, f), view.me)), m.hpPct) : 0), 0)));
+  }
+
+  private chooseSlot(a: AnyObject, slot: number, view: BattleView, req: AnyObject, switchedTo: Set<number>, partner: SlotPlan | null): SlotPlan {
+    const me = view.me.active[slot]!;
     const ally = view.me.active[1 - slot];
     const foes = view.foe.active;
-    let best = { score: -Infinity, choice: 'move 1' };
-    const consider = (score: number, choice: string) => { if (score > best.score) best = { score, choice }; };
-    const threatened = this.threatenedBy(me, view);
+    const allyTarget = `-${2 - slot}`;
+    let best: SlotPlan = { choice: 'move 1', score: -Infinity, kind: 'attack' };
+    const consider = (p: SlotPlan) => { if (p.score > best.score) best = p; };
+    // locked into a move (charging, Outrage...): Showdown takes it without a target
+    if ((a.moves as AnyObject[]).length === 1 && !a.moves[0].target) return { choice: 'move 1', score: 0.5, kind: 'attack' };
+
+    // what the foes will probably do to us, after our partner's Fake Out / Follow Me
+    const intents = this.foeIntents(view).filter((it) => !(partner?.kind === 'fakeout' && partner.target === it.foe && this.flinchable(foes[it.foe]!)));
+    const incoming = (s: number) => intents.reduce((sum, it) => {
+      if (!it.hits.includes(s)) return sum;
+      if (partner?.kind === 'redirect' && !it.spread && s === slot) return sum; // partner draws single-target moves
+      return sum + it.dmg[s];
+    }, 0);
+    const myIncoming = incoming(slot);
+    const danger = myIncoming / Math.max(0.01, me.hpPct);
+    // faster foes that will knock us out before we move: only priority moves (or Protect) still count
+    const fastIncoming = intents.reduce((sum, it) => sum + (it.hits.includes(slot) && it.fast[slot] &&
+      !(partner?.kind === 'redirect' && !it.spread) ? it.dmg[slot] : 0), 0);
+    const diesFirst = fastIncoming >= me.hpPct;
+    const allyDanger = ally ? incoming(1 - slot) / Math.max(0.01, ally.hpPct) : 0;
+    const threats = intents.filter((it) => it.hits.includes(slot) && it.dmg[slot] > 0.05);
     const myTeamSlow = view.me.all.filter((m) => !m.fainted).reduce((s, m) => s + m.stats.spe, 0) <
       view.foe.all.filter((m) => !m.fainted).reduce((s, m) => s + m.stats.spe, 0);
+    const threatOf = foes.map((f) => (f ? this.threat(f, view) : 0));
+    const mySpeed = speed(me, view.me.tailwind, view);
+    const outspeeds = (f: MonView) => (view.trickRoom ? mySpeed < speed(f, view.foe.tailwind, view) : mySpeed > speed(f, view.foe.tailwind, view));
 
     (a.moves as AnyObject[]).forEach((m, i) => {
       if (m.disabled) return;
       const id: string = m.id, n = i + 1;
       const move = dex.moves.get(id);
       if (willFail(id, me, view)) return;
-      if (PROTECT.has(id)) { consider(threatened && !me.protectedLastTurn ? 1000 : -1, `move ${n}`); return; }
-      if (move.category === 'Status') {
-        let s = 0.05;
-        if (id === 'tailwind' && !view.me.tailwind && !view.trickRoom) s = view.turn <= 2 ? 0.9 : 0.4;
-        if (id === 'trickroom' && !view.trickRoom && myTeamSlow) s = 0.95;
-        if (id === 'reflect' && !view.me.reflect) s = 0.35;
-        if (id === 'lightscreen' && !view.me.lightScreen) s = 0.35;
-        if (id === 'auroraveil' && !view.me.auroraVeil && (view.weather === 'snowscape' || view.weather === 'hail')) s = 0.5;
-        if (id === 'calmmind' || id === 'swordsdance' || id === 'nastyplot' || id === 'dragondance') s = (me.boosts.spa ?? 0) + (me.boosts.atk ?? 0) < 2 && !threatened ? 0.3 : 0;
-        if (NEEDS_TARGET.has(move.target)) {
-          const t = foes.findIndex((f) => f);
-          consider(s, `move ${n} ${t >= 0 ? t + 1 : 1}`);
-        } else consider(s, `move ${n}`);
+
+      if (PROTECT.has(id)) {
+        if (me.protectedLastTurn) return;
+        let s = danger >= 1 ? 0.9 : danger >= 0.6 ? 0.25 : 0.01;
+        // pointless if we move first and knock out the only threat
+        if (threats.length === 1 && outspeeds(foes[threats[0].foe]!) && this.bestKo(me, foes[threats[0].foe]!, view)) s *= 0.25;
+        if (partner?.kind === 'protect' && danger < 1) s *= 0.5;
+        consider({ choice: `move ${n}`, score: s, kind: 'protect' });
         return;
       }
-      const accuracy = move.accuracy === true ? 1 : (move.accuracy as number) / 100;
-      const scoreOn = (f: MonView | null, spread: boolean) => {
-        if (!f) return 0;
-        const r = estimateDamage(me, f, id, view, spread, view.foe);
-        const exp = Math.min(avg(r), f.hpPct);
-        const ko = r.min >= f.hpPct ? 2 : r.max >= f.hpPct ? 1.4 : 1;
-        return exp * ko * accuracy;
-      };
-      if (isSpread(id)) {
-        const live = foes.filter(Boolean).length;
-        let s = foes.reduce((sum, f) => sum + scoreOn(f, live > 1), 0);
-        if (move.target === 'allAdjacent' && ally) {
-          const hurt = estimateDamage(me, ally, id, view, true, view.me);
-          s -= Math.min(avg(hurt), ally.hpPct) * 1.5;
+      if (id === 'wideguard') {
+        const spreadDmg = intents.filter((it) => it.spread).reduce((s, it) => s + it.dmg[0] + it.dmg[1], 0);
+        consider({ choice: `move ${n}`, score: spreadDmg * 0.6, kind: 'support' });
+        return;
+      }
+      if (id === 'fakeout') {
+        foes.forEach((f, t) => {
+          if (!f || !this.flinchable(f)) return;
+          if (partner?.kind === 'fakeout' && partner.target === t) return;
+          const dmg = Math.min(avg(estimateDamage(me, f, id, view, false, view.foe)), f.hpPct);
+          let s = 0.45 + 0.5 * Math.min(1.5, threatOf[t]) + dmg;
+          if (partner && (partner.kind === 'setup' || partner.kind === 'redirect')) s += 0.35;
+          consider({ choice: `move ${n} ${t + 1}`, score: s, kind: 'fakeout', target: t, dmg });
+        });
+        return;
+      }
+      if (REDIRECT.has(id)) {
+        if (!ally || danger >= 1) return;
+        let s = 0.05;
+        if (partner?.kind === 'setup') s = 0.95;
+        else if (allyDanger >= 1) s = 0.7;
+        if (id === 'ragepowder' && foes.some((f) => f && f.types.includes('Grass'))) s *= 0.5;
+        consider({ choice: `move ${n}`, score: s, kind: 'redirect' });
+        return;
+      }
+      if (id === 'helpinghand') {
+        if (!ally) return;
+        const allyAttack = partner?.kind === 'attack' ? partner.score : this.bestDamage(ally, view);
+        consider({ choice: `move ${n} ${allyTarget}`, score: 0.5 * allyAttack, kind: 'helpinghand' });
+        return;
+      }
+      if (move.category === 'Status') {
+        this.statusMove(id, n, move, me, view, danger, myTeamSlow, threatOf, partner, consider);
+        return;
+      }
+
+      // attacks
+      const accuracy = move.accuracy === true ? 1 : (move.accuracy as number) / 100
+        * (rainy(view) && (id === 'thunder' || id === 'hurricane') ? 100 / (move.accuracy as number) : 1);
+      const spread = isSpreadIn(id, view, me);
+      const liveFoes = foes.filter(Boolean).length;
+      const scoreOn = (f: MonView | null, t: number, spreadHit: boolean) => {
+        if (!f) return { v: 0, dmg: 0 };
+        const r = estimateDamage(me, f, id, view, spreadHit, view.foe);
+        let left = f.hpPct;
+        if (partner?.kind === 'attack' && partner.target === t && partner.dmg) {
+          if (partner.dmg >= left) return { v: avg(r) * 0.15, dmg: avg(r) }; // partner already knocks it out: don't waste the hit
+          left -= partner.dmg;
         }
-        consider(s, `move ${n}`);
+        if (partner?.kind === 'attack' && partner.spreadDmg?.[t]) left = Math.max(0.01, left - partner.spreadDmg[t]);
+        const koChance = r.min >= left ? 1 : r.max >= left ? (r.max - left) / Math.max(0.001, r.max - r.min) : 0;
+        const exp = Math.min(avg(r), left);
+        let v = accuracy * (exp + koChance * (0.15 + 0.3 * Math.min(1.5, threatOf[t])));
+        if (diesFirst && move.priority <= 0) v *= 0.15;
+        return { v, dmg: Math.min(avg(r), f.hpPct) * accuracy };
+      };
+      let speedControl = 0;
+      if (move.secondary?.boosts?.spe || ['icywind', 'electroweb', 'bulldoze', 'rocktomb', 'lowsweep'].includes(id)) {
+        speedControl = foes.filter((f) => f && !outspeeds(f)).length * (view.trickRoom ? -0.1 : 0.12);
+      }
+      if (spread) {
+        const parts = foes.map((f, t) => scoreOn(f, t, liveFoes > 1));
+        let s = parts.reduce((sum, p) => sum + p.v, 0) + speedControl;
+        if (dex.moves.get(id).target === 'allAdjacent' && ally) {
+          const hurt = estimateDamage(me, ally, id, view, true, view.me);
+          const immune = hurt.max === 0;
+          if (!immune) s -= Math.min(avg(hurt), ally.hpPct) * (avg(hurt) >= ally.hpPct ? 3 : 1.5);
+        }
+        const tgt = NEEDS_TARGET.has(move.target) ? ` ${Math.max(0, foes.findIndex(Boolean)) + 1}` : '';
+        consider({ choice: `move ${n}${tgt}`, score: s, kind: 'attack', spreadDmg: parts.map((p) => p.dmg) });
       } else if (NEEDS_TARGET.has(move.target) && !move.target.startsWith('adjacentAlly')) {
-        foes.forEach((f, t) => { if (f) consider(scoreOn(f, false), `move ${n} ${t + 1}`); });
+        foes.forEach((f, t) => {
+          if (!f) return;
+          const p = scoreOn(f, t, false);
+          consider({ choice: `move ${n} ${t + 1}`, score: p.v + speedControl / 2, kind: 'attack', target: t, dmg: p.dmg });
+        });
       } else if (!move.target.startsWith('adjacentAlly')) {
-        consider(foes.reduce((m2, f) => Math.max(m2, scoreOn(f, false)), 0), `move ${n}`);
+        let bp = { v: 0, dmg: 0 }, bt = 0;
+        foes.forEach((f, t) => { const p = scoreOn(f, t, false); if (p.v > bp.v) { bp = p; bt = t; } });
+        consider({ choice: `move ${n}`, score: bp.v, kind: 'attack', target: bt, dmg: bp.dmg });
       }
     });
 
-    if (best.score < 0.1 && !a.trapped && !a.maybeTrapped) {
+    if (best.score === -Infinity) {
+      const i = (a.moves as AnyObject[]).findIndex((m) => !m.disabled);
+      const m = a.moves[Math.max(0, i)];
+      const tgt = NEEDS_TARGET.has(m.target) ? (m.target.startsWith('adjacentAlly') ? ` ${allyTarget}` : ` ${Math.max(0, foes.findIndex(Boolean)) + 1}`) : '';
+      best = { choice: `move ${Math.max(0, i) + 1}${tgt}`, score: 0, kind: 'attack' };
+    }
+    // switch out when staying does little and something on the bench does better (or we are about to faint for nothing)
+    if ((best.score < 0.1 || (danger >= 1 && best.kind !== 'protect' && best.score < 0.5)) && !a.trapped && !a.maybeTrapped) {
       const side = req.side.pokemon as AnyObject[];
       const options = side.map((_p, i) => i).filter((i) => !side[i].active && !side[i].condition.endsWith(' fnt') && !switchedTo.has(i));
       const target = options.length ? this.bestSwitch(options, req, view) : -1;
       if (target >= 0) {
-        const benchMon = view.me.all[target];
+        const benchMon = this.monFor(req, view, target);
         const benchBest = benchMon ? this.bestDamage(benchMon, view) : 0;
-        if (benchBest > Math.max(0.25, best.score * 2)) { switchedTo.add(target); return `switch ${target + 1}`; }
+        if (benchBest > Math.max(0.25, best.score * 2)) { switchedTo.add(target); return { choice: `switch ${target + 1}`, score: benchBest, kind: 'switch' }; }
       }
     }
-    return best.choice;
+    return best;
+  }
+
+  private statusMove(id: string, n: number, move: AnyObject, me: MonView, view: BattleView, danger: number, myTeamSlow: boolean,
+    threatOf: number[], partner: SlotPlan | null, consider: (p: SlotPlan) => void) {
+    const foes = view.foe.active;
+    const safe = danger < 0.6 || partner?.kind === 'redirect' || partner?.kind === 'fakeout';
+    if (id === 'tailwind') {
+      if (view.me.tailwind || view.trickRoom) return;
+      const slower = foes.filter((f) => f && speed(f, view.foe.tailwind, view) > speed(me, false, view)).length;
+      consider({ choice: `move ${n}`, score: (slower ? 0.55 + 0.25 * slower : 0.2) + (safe ? 0.15 : 0), kind: 'setup' });
+      return;
+    }
+    if (id === 'trickroom') {
+      if (view.trickRoom ? myTeamSlow : !myTeamSlow) return;
+      consider({ choice: `move ${n}`, score: 1.0 + (safe ? 0.2 : 0), kind: 'setup' });
+      return;
+    }
+    if (SETUP.has(id)) {
+      const boosts = (me.boosts.atk ?? 0) + (me.boosts.spa ?? 0) + (me.boosts.def ?? 0) + (me.boosts.spd ?? 0);
+      if (boosts >= 2 || !safe) return;
+      consider({ choice: `move ${n}`, score: partner?.kind === 'redirect' || partner?.kind === 'fakeout' ? 0.85 : 0.4, kind: 'setup' });
+      return;
+    }
+    let s = 0.03;
+    if (id === 'reflect' && !view.me.reflect) s = 0.35;
+    if (id === 'lightscreen' && !view.me.lightScreen) s = 0.35;
+    if (id === 'auroraveil' && !view.me.auroraVeil) s = 0.6;
+    if (['sunnyday', 'raindance', 'sandstorm', 'snowscape'].includes(id)) {
+      const w = { sunnyday: 'sunnyday', raindance: 'raindance', sandstorm: 'sandstorm', snowscape: 'snowscape' }[id as 'sunnyday'];
+      s = view.weather === w ? -1 : view.me.all.some((m) => !m.fainted && abuses(m.set).includes(({ sunnyday: 'sun', raindance: 'rain', sandstorm: 'sand', snowscape: 'snow' } as AnyObject)[id])) ? 0.6 : 0.05;
+    }
+    if (!NEEDS_TARGET.has(move.target)) { consider({ choice: `move ${n}`, score: s, kind: 'support' }); return; }
+    // targeted status: put it on the foe it hurts most
+    foes.forEach((f, t) => {
+      if (!f) return;
+      let v = s;
+      const fAb = dex.toID(f.ability);
+      if (SLEEP.has(id)) {
+        const blocked = !!f.status || (grounded(f) && (view.terrain === 'electricterrain' || view.terrain === 'mistyterrain')) ||
+          (!!move.flags?.powder && (f.types.includes('Grass') || fAb === 'overcoat' || dex.toID(f.item) === 'safetygoggles')) ||
+          ['insomnia', 'vitalspirit', 'sweetveil', 'comatose', 'purifyingsalt'].includes(fAb);
+        v = blocked ? 0 : (0.55 + 0.3 * Math.min(1.5, threatOf[t])) * (id === 'yawn' ? 0.5 : 1);
+      }
+      if (id === 'willowisp' && !f.status && !f.types.includes('Fire') && f.stats.atk > f.stats.spa) v = 0.35 + 0.3 * Math.min(1.5, threatOf[t]);
+      if (id === 'thunderwave' && !f.status && !f.types.includes('Ground') && !f.types.includes('Electric')) v = view.trickRoom ? 0.05 : 0.35;
+      if (id === 'taunt' && f.moves.some((mv) => mv === 'trickroom' || mv === 'tailwind' || REDIRECT.has(mv) || SETUP.has(mv))) v = 0.45;
+      if (id === 'encore' && f.protectedLastTurn) v = 0.5;
+      if (id === 'partingshot' || id === 'snarl') v = 0.3;
+      consider({ choice: `move ${n} ${t + 1}`, score: v, kind: 'support', target: t });
+    });
+  }
+
+  private flinchable(f: MonView): boolean {
+    return !f.types.includes('Ghost') && !FAKE_OUT_IMMUNE.has(dex.toID(f.ability)) && dex.toID(f.item) !== 'covertcloak';
+  }
+
+  /** Can `me` knock `f` out with one hit (lowest roll)? */
+  private bestKo(me: MonView, f: MonView, view: BattleView): boolean {
+    return me.moves.some((mv) => estimateDamage(me, f, mv, view, false, view.foe).min >= f.hpPct);
   }
 
   private bestDamage(m: MonView, view: BattleView): number {
-    return Math.max(0, ...view.foe.active.filter(Boolean).flatMap((f) => m.moves.map((mv) => avg(estimateDamage(m, f!, mv, view, false)))));
+    return Math.max(0, ...view.foe.active.filter(Boolean).flatMap((f) => m.moves.map((mv) => Math.min(f!.hpPct, avg(estimateDamage(m, f!, mv, view, false, view.foe))))));
   }
 
-  /** Index (in req.side.pokemon order) of the bench Pokémon that hits the current foes hardest. */
+  private monFor(req: AnyObject, view: BattleView, i: number): MonView | undefined {
+    const ident = (req.side.pokemon[i].ident as string).split(': ')[1];
+    return view.me.all.find((m) => m.set?.name === ident || m.species === ident) ?? view.me.all[i];
+  }
+
+  /** Index (in req.side.pokemon order) of the bench Pokémon that hits the current foes hardest and takes their hits best. */
   private bestSwitch(options: number[], req: AnyObject, view: BattleView): number {
-    let best = options[0], bestScore = -1;
+    let best = options[0], bestScore = -Infinity;
     for (const i of options) {
-      const ident = (req.side.pokemon[i].ident as string).split(': ')[1];
-      const mon = view.me.all.find((m) => m.set?.name === ident || m.species === ident) ?? view.me.all[i];
-      const s = mon ? this.bestDamage(mon, view) : 0;
+      const mon = this.monFor(req, view, i);
+      if (!mon) continue;
+      const taken = Math.max(0, ...view.foe.active.filter(Boolean).flatMap((f) => f!.moves.map((mv) => avg(estimateDamage(f!, mon, mv, view, false, view.me)))));
+      const s = this.bestDamage(mon, view) - 0.4 * Math.min(1, taken / Math.max(0.05, mon.hpPct));
       if (s > bestScore) { bestScore = s; best = i; }
     }
     return best;
   }
 }
+
+function rainy(view: BattleView) { return view.weather === 'raindance' || view.weather === 'primordialsea'; }

@@ -7,7 +7,7 @@ export interface MonView {
   item: string; ability: string; moves: string[]; fainted: boolean;
   /** 0 or 1 when on the field, -1 on the bench */ position: number;
   isMega: boolean; protectedLastTurn: boolean; set: PokemonSet;
-  /** turns this Pokémon has been on the field (0 on the turn it came in) */ activeTurns: number;
+  /** moves this Pokémon has made since it came in (Fake Out works only at 0) */ movesSinceSwitch: number;
 }
 export interface SideView { id: 'p1' | 'p2'; active: (MonView | null)[]; bench: MonView[]; all: MonView[];
   tailwind: boolean; reflect: boolean; lightScreen: boolean; auroraVeil: boolean }
@@ -22,7 +22,7 @@ function monView(p: any): MonView {
     position: p.isActive ? p.position : -1, isMega: !!p.species.isMega,
     // Showdown keeps a 'stall' volatile after a successful Protect-type move; it fades if not used again
     protectedLastTurn: !!p.volatiles?.stall,
-    activeTurns: p.isActive ? p.activeTurns ?? 0 : 0,
+    movesSinceSwitch: p.isActive ? p.activeMoveActions ?? 0 : 0,
     set: p.set,
   };
 }
