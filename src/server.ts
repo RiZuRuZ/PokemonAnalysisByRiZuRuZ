@@ -10,6 +10,7 @@ import { Evaluator } from './eval/evaluate';
 import { runSearch, DEFAULT_SEARCH, Candidate, SearchOptions } from './search/search';
 import { explain, matchupLines } from './search/explain';
 import { listSaved, saveTeam, renameSaved, deleteSaved, saveRun, defaultName } from './history/store';
+import { readableLog } from './battle/readable';
 import { runJob } from './eval/jobs';
 import { seedFor } from './eval/evaluate';
 
@@ -100,11 +101,20 @@ export function createServer(opts: { dataDir?: string; threads?: number; searchO
     if (!c || o < 0) return null;
     const r = runJob({ a: c.sets, b: run.meta[o].sets, seed: seedFor(7, o, 0), flip: false, keepLog: true, lookahead: true });
     const log = (r.log ?? '').replace(/<\//g, '<\\/');
-    const title = `${cand === 0 ? 'Your original team' : '#' + cand} vs ${run.meta[o].label}`.replace(/</g, '&lt;');
+    const esc = (x: string) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const ours = cand === 0 ? 'Your team' : '#' + cand;
+    const title = esc(`${cand === 0 ? 'Your original team' : '#' + cand} vs ${run.meta[o].label}`);
+    // a plain turn-by-turn log that needs nothing online, in case the animated viewer is blocked or slow to load
+    const turns = readableLog(r.log ?? '', { p1: ours, p2: 'opponent' });
+    const text = turns.map((t) => `<h3>${t.turn ? 'Turn ' + t.turn : 'Start'}</h3><ul>${t.lines.map((l) => `<li${l.startsWith('  ') ? ' class="sub"' : ''}>${esc(l.trim())}</li>`).join('')}</ul>`).join('');
     return `<!DOCTYPE html><meta charset="utf-8"><title>${title}</title>
-<style>body{background:#0F1216;color:#E6E8EC;font-family:Inter,system-ui,sans-serif;margin:16px}</style>
+<style>body{background:#0F1216;color:#E6E8EC;font-family:Inter,system-ui,sans-serif;margin:16px}
+#text{max-width:1180px;margin:24px auto;line-height:1.5}#text h3{font-size:15px;margin:16px 0 4px;color:#9DB4FF}#text ul{margin:0;padding-left:18px}
+#text li.sub{color:#A9B0BB;list-style:none;margin-left:12px}.note{color:#A9B0BB;font-size:13px;max-width:1180px;margin:8px auto}</style>
 <h1 style="font-size:18px">${title} · ${r.result === 1 ? 'won' : r.result === 0 ? 'lost' : 'draw'} in ${r.turns} turns</h1>
 <div class="wrapper replay-wrapper" style="max-width:1180px;margin:0 auto"><div class="battle"></div><div class="battle-log"></div><div class="replay-controls"></div></div>
+<p class="note">The animated viewer loads from play.pokemonshowdown.com. If it stays blank, read the battle below, or turn off the browser's ad/tracker shield for localhost.</p>
+<section id="text"><h2 style="font-size:16px">Turn by turn</h2>${text}</section>
 <script type="text/plain" class="battle-log-data">${log}</script>
 <script src="https://play.pokemonshowdown.com/js/replay-embed.js"></script>`;
   }
