@@ -105,7 +105,8 @@ $('cancelPasteBtn').onclick = () => { if (state.sets.length) $('pasteBox').hidde
 $('loadTeamBtn').onclick = async () => {
   const r = await api('/api/team', { method: 'POST', body: { paste: $('pasteInput').value } });
   if (!r.ok) return showErrors($('teamErrors'), r.data?.errors || ['Could not read that team.']);
-  showErrors($('teamErrors'), []);
+  const w = r.data.warnings || [];
+  showErrors($('teamErrors'), w.length ? ['Heads up: ' + w.join('; ') + '. Pokémon with no stat points get a standard spread when tuning starts; you can also set them by clicking the Pokémon.'] : []);
   state.sets = r.data.sets; state.locks = Array(6).fill('none');
   $('pasteBox').hidden = true; saveLocal(); renderTeam();
 };
@@ -263,9 +264,11 @@ $('startBtn').onclick = async () => {
   es = new EventSource(`/api/search/${state.runId}/events`);
   es.addEventListener('progress', (e) => {
     const p = JSON.parse(e.data);
+    if (p.phase === 'final') { $('progressText').textContent = `Re-checking the best teams with more battles (${p.step} of ${p.steps})…`; return; }
+    if (p.phase === 'explain') { $('progressText').textContent = 'Working out which changes helped…'; $('progressBar').style.width = '100%'; return; }
     const left = Math.max(0, Math.ceil((p.budgetMs - p.elapsedMs) / 60000));
     $('progressText').textContent = `Generation ${p.generation} · ${p.battles.toLocaleString()} battles · ${left} min left`;
-    $('progressBar').style.width = `${Math.min(100, (100 * p.elapsedMs) / p.budgetMs)}%`;
+    $('progressBar').style.width = `${Math.min(100, (100 * p.elapsedMs) / (p.budgetMs * 0.75))}%`;
     $('progressBest').textContent = `Best so far: ${pct(p.bestWinRate)} win rate (quick estimate, re-checked at the end)`;
   });
   const finish = () => { es?.close(); es = null; state.runId = null; $('startBtn').disabled = false; $('startBtn').textContent = 'Start tuning'; };
@@ -300,7 +303,8 @@ function showResults(s) {
   if (!s.top.length) table.append(h('tr', {}, h('td', { colspan: 5, class: 'muted' }, 'All six Pokémon are fully locked, so there was nothing to change. This is your team’s score against the meta.')));
 
   const ex = $('explainBox');
-  ex.replaceChildren(h('b', {}, s.top.length ? 'Why #1 is better' : 'Matchups'),
+  ex.replaceChildren(...(s.notices?.length ? [h('div', { class: 'warn', style: 'white-space:pre-wrap;align-self:stretch' }, s.notices.join('\n'))] : []),
+    h('b', {}, s.top.length ? 'Why #1 is better' : 'Matchups'),
     ...(s.explanations.length ? s.explanations.map((t) => h('div', {}, t)) : s.top.length ? [h('div', { class: 'muted' }, 'The best team found is your original team. Try a longer time budget or unlock more Pokémon.')] : []),
     ...s.matchups.map((t) => h('div', { class: 'muted' }, t)));
 

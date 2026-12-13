@@ -1,6 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { Worker } from 'worker_threads';
+import { pathToFileURL } from 'url';
 import { PokemonSet } from '../engine/showdown';
 import { teamKey } from '../team/team';
 import { MetaTeam } from '../meta/types';
@@ -28,34 +29,50 @@ export class Evaluator {
   private workers: Worker[] = [];
   private free: Worker[] = [];
   private queue: { jobs: Job[]; resolve: (r: JobResult[]) => void; reject: (e: Error) => void }[] = [];
-  private pending = new Map<number, { resolve: (r: JobResult[]) => void; reject: (e: Error) => void; worker: Worker }>();
+  private pending = new Map<number, { jobs: Job[]; resolve: (r: JobResult[]) => void; reject: (e: Error) => void; worker: Worker }>();
   private nextId = 1;
   private cache = new Map<string, EvalResult>();
   readonly threads: number;
 
   constructor(threads?: number) {
     this.threads = Math.max(1, threads ?? (os.availableParallelism() - 1));
-    if (this.threads > 1) {
-      for (let i = 0; i < this.threads; i++) {
-        const w = new Worker(path.join(__dirname, 'worker.ts'), { execArgv: ['--import', 'tsx'] });
-        w.on('message', (m: { id: number; results?: JobResult[]; error?: string }) => {
-          const p = this.pending.get(m.id);
-          if (!p) return;
-          this.pending.delete(m.id);
-          if (m.error) p.reject(new Error(m.error)); else p.resolve(m.results!);
-          this.free.push(w); this.pump();
-        });
-        w.on('error', (e) => { for (const [id, p] of this.pending) if (p.worker === w) { this.pending.delete(id); p.reject(e as Error); } });
-        this.workers.push(w); this.free.push(w);
-      }
-    }
+    if (this.threads > 1) for (let i = 0; i < this.threads; i++) this.spawn();
+  }
+
+  /** tsx is resolved from this package, not the current folder, so `npm start` works from anywhere. */
+  private spawn() {
+    const w = new Worker(path.join(__dirname, 'worker.ts'), { execArgv: ['--import', pathToFileURL(require.resolve('tsx')).href] });
+    w.on('message', (m: { id: number; results?: JobResult[]; error?: string }) => {
+      const p = this.pending.get(m.id);
+      if (!p) return;
+      this.pending.delete(m.id);
+      if (m.error) p.reject(new Error(m.error)); else p.resolve(m.results!);
+      this.free.push(w); this.pump();
+    });
+    const dead = () => this.retire(w);
+    w.on('error', dead);
+    w.on('exit', dead);
+    this.workers.push(w); this.free.push(w);
+  }
+
+  /** A worker that crashed or exited: forget it and finish its chunk (and, with no workers left, the queue) in this thread. */
+  private retire(w: Worker) {
+    if (!this.workers.includes(w)) return;
+    this.workers = this.workers.filter((x) => x !== w);
+    this.free = this.free.filter((x) => x !== w);
+    for (const [id, p] of this.pending) if (p.worker === w) { this.pending.delete(id); this.runInline(p.jobs, p.resolve, p.reject); }
+    if (!this.workers.length) for (const t of this.queue.splice(0)) this.runInline(t.jobs, t.resolve, t.reject);
+  }
+
+  private runInline(jobs: Job[], resolve: (r: JobResult[]) => void, reject: (e: Error) => void) {
+    setImmediate(() => { try { resolve(jobs.map(runJob)); } catch (e) { reject(e as Error); } });
   }
 
   private pump() {
     while (this.free.length && this.queue.length) {
       const w = this.free.pop()!, task = this.queue.shift()!;
       const id = this.nextId++;
-      this.pending.set(id, { resolve: task.resolve, reject: task.reject, worker: w });
+      this.pending.set(id, { jobs: task.jobs, resolve: task.resolve, reject: task.reject, worker: w });
       w.postMessage({ id, jobs: task.jobs });
     }
   }
@@ -65,7 +82,10 @@ export class Evaluator {
     if (this.threads <= 1) return jobs.map(runJob);
     const chunks: Job[][] = [];
     for (let i = 0; i < jobs.length; i += CHUNK) chunks.push(jobs.slice(i, i + CHUNK));
-    const parts = await Promise.all(chunks.map((c) => new Promise<JobResult[]>((resolve, reject) => { this.queue.push({ jobs: c, resolve, reject }); this.pump(); })));
+    const parts = await Promise.all(chunks.map((c) => new Promise<JobResult[]>((resolve, reject) => {
+      if (!this.workers.length) return this.runInline(c, resolve, reject);
+      this.queue.push({ jobs: c, resolve, reject }); this.pump();
+    })));
     return parts.flat();
   }
 
@@ -88,7 +108,8 @@ export class Evaluator {
   }
 
   async close(): Promise<void> {
-    await Promise.all(this.workers.map((w) => w.terminate()));
+    const ws = this.workers; this.workers = [];
+    await Promise.all(ws.map((w) => w.terminate()));
     this.workers = []; this.free = [];
   }
 }

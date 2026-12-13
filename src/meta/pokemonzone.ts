@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import { Teams, validateTeam } from '../engine/showdown';
-import { teamKey } from '../team/team';
+import { teamKey, normalizeSets } from '../team/team';
 import { MetaTeam } from './types';
 import { fillStatPoints } from './spreads';
 
@@ -42,7 +42,7 @@ export function parsePokemonZoneTournament(html: string, info: { title: string; 
     let sets = null;
     try { sets = Teams.import(paste); } catch { sets = null; }
     if (!sets || sets.length !== 6) { warnings.push(`${label}: could not read a 6-Pokémon team, skipped`); return; }
-    const filled = sets.map((s) => fillStatPoints(s, {}));
+    const filled = normalizeSets(sets).map((s) => fillStatPoints(s, {}));
     const problems = validateTeam(filled);
     if (problems.length) { warnings.push(`${label}: ${problems[0]} (skipped)`); return; }
     teams.push({ id: 'pz-' + teamKey(filled), source: 'pokemon-zone', label, sets: filled, weight: placingWeight(place), date: info.date });

@@ -7,7 +7,7 @@ import { rng } from '../battle/player';
 
 export interface SearchOptions { timeBudgetMs: number; population: number; elite: number; gamesPerOpponent: number; finalGamesPerOpponent: number; seed: number }
 export interface Candidate { team: TunerTeam; result: EvalResult; lineage: Change[] }
-export interface Progress { generation: number; best: Candidate; elapsedMs: number; battles: number }
+export interface Progress { generation: number; best: Candidate; elapsedMs: number; battles: number; phase?: 'search' | 'final'; step?: number; steps?: number }
 
 export const DEFAULT_SEARCH: Omit<SearchOptions, 'timeBudgetMs' | 'seed'> = { population: 16, elite: 4, gamesPerOpponent: 10, finalGamesPerOpponent: 50 };
 
@@ -38,7 +38,11 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
   const t0 = Date.now();
   const r = rng(opts.seed);
   const screenSeed = opts.seed * 7919 + 1, finalSeed = opts.seed * 7919 + 1000003;
-  const finalOf = async (team: TunerTeam): Promise<Candidate> => ({ team, result: await ev.evaluate(team.sets, meta, opts.finalGamesPerOpponent, finalSeed), lineage: diffTeams(baseline.sets, team.sets) });
+  let finalGames = opts.finalGamesPerOpponent;
+  const finalOf = async (team: TunerTeam): Promise<Candidate> => ({ team, result: await ev.evaluate(team.sets, meta, finalGames, finalSeed), lineage: diffTeams(baseline.sets, team.sets) });
+  // The final re-check (top 5 + baseline) and the explanations after it must fit in the budget too: keep a quarter of it for them.
+  const FINAL_SHARE = 0.25, FINAL_CANDIDATES = 6;
+  const searchDeadline = opts.timeBudgetMs * (1 - FINAL_SHARE);
 
   if (baseline.locks.every((l) => l === 'full')) {
     const b = await finalOf(baseline);
@@ -59,10 +63,10 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
   }
   const pool = new Map<string, Candidate>();
   let generation = 0;
-  const outOfTime = () => signal?.aborted || Date.now() - t0 >= opts.timeBudgetMs;
+  const outOfTime = () => signal?.aborted || Date.now() - t0 >= searchDeadline;
   while (true) {
     for (const t of pop) {
-      if (signal?.aborted) break;
+      if (outOfTime() && pool.size) break;
       const c = await evalScreen(t);
       pool.set(teamKey(t.sets), c);
     }
@@ -83,10 +87,26 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
     pop = next;
   }
   const ranked = [...pool.values()].sort((a, b) => b.result.winRate - a.result.winRate);
+  // Scale the final games to what the measured speed allows in the reserved share (never more than asked, at least a few).
+  const msPerBattle = battles ? (Date.now() - t0) / battles : 0;
+  if (msPerBattle > 0) {
+    const reserveMs = Math.max(0, opts.timeBudgetMs - (Date.now() - t0)) * 0.8;
+    const fit = Math.floor(reserveMs / (msPerBattle * FINAL_CANDIDATES * Math.max(1, meta.length)));
+    finalGames = Math.max(Math.min(4, opts.finalGamesPerOpponent), Math.min(opts.finalGamesPerOpponent, fit));
+  }
   const topTeams = ranked.slice(0, 5).map((c) => c.team);
   if (!topTeams.length) topTeams.push(baseline);
   const top = [] as Candidate[];
-  for (const t of topTeams) top.push(await finalOf(t));
+  const steps = topTeams.length + 1;
+  const finalProgress = (step: number) => onProgress({ generation, best: top[0] ?? ranked[0] ?? { team: baseline, result: { teamKey: '', winRate: 0, ci95: [0, 1], perOpponent: [] }, lineage: [] },
+    elapsedMs: Date.now() - t0, battles, phase: 'final', step, steps });
+  for (const t of topTeams) {
+    finalProgress(top.length + 1);
+    top.push(await finalOf(t));
+    battles += meta.length * finalGames;
+  }
   top.sort((a, b) => b.result.winRate - a.result.winRate);
-  return { baseline: await finalOf(baseline), top };
+  finalProgress(steps);
+  const base = await finalOf(baseline);
+  return { baseline: base, top };
 }

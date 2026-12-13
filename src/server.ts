@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { dex, PokemonSet, validateTeam } from './engine/showdown';
-import { parsePaste, toPaste, LockMode, TunerTeam } from './team/team';
+import { parsePaste, toPaste, LockMode, TunerTeam, statPointNotes, spTotal } from './team/team';
+import { fillStatPoints } from './meta/spreads';
 import { loadMeta, refreshMeta, addUserTeam, removeMetaTeam, defaultDataDir, MetaData } from './meta/store';
 import { Evaluator } from './eval/evaluate';
 import { runSearch, DEFAULT_SEARCH, Candidate, SearchOptions } from './search/search';
@@ -50,21 +51,36 @@ export function createServer(opts: { dataDir?: string; threads?: number; searchO
     const minutes = Math.min(240, Math.max(0.05, Number(body.timeBudgetMin) || 30));
     const run: Run = { id: randomUUID(), startedAt: new Date().toISOString(), status: 'running', abort: new AbortController(), listeners: new Set(), events: [], meta: meta.teams, minutes, baselineLocks: locks };
     runs.set(run.id, run);
-    const baseline: TunerTeam = { sets: parsed.team, locks };
+    // Pastes from pokemon-zone carry no stat points; meta teams get filled to 66, so do the same for free slots and say so.
+    const notices: string[] = [];
+    const sets = parsed.team.map((set, i) => {
+      const total = spTotal(set);
+      if (total >= 66) return set;
+      if (total === 0 && locks[i] !== 'full') {
+        const f = fillStatPoints(set, meta.usage);
+        const desc = Object.entries(f.evs).filter(([, v]) => v).map(([k, v]) => `${v} ${k === 'hp' ? 'HP' : k.charAt(0).toUpperCase() + k.slice(1)}`).join(' / ');
+        notices.push(`${set.species} had no stat points, so it started with ${desc} (the tuner may change this).`);
+        return f;
+      }
+      notices.push(`${set.species} uses only ${total} of 66 stat points${locks[i] === 'full' ? ' and is locked, so it was left as is' : ''}.`);
+      return set;
+    });
+    const baseline: TunerTeam = { sets, locks };
     const sOpts: SearchOptions = { ...DEFAULT_SEARCH, timeBudgetMs: minutes * 60000, seed: Date.now() & 0xffff, ...opts.searchOverrides };
     (async () => {
       try {
         let battles = 0;
         const r = await runSearch(baseline, meta.teams, meta.usage, ev, sOpts, (p) => {
           battles = p.battles;
-          emit(run, 'progress', { generation: p.generation, bestWinRate: p.best.result.winRate, elapsedMs: p.elapsedMs, battles: p.battles, budgetMs: sOpts.timeBudgetMs });
+          emit(run, 'progress', { generation: p.generation, bestWinRate: p.best.result.winRate, elapsedMs: p.elapsedMs, battles: p.battles, budgetMs: sOpts.timeBudgetMs, phase: p.phase ?? 'search', step: p.step, steps: p.steps });
         }, run.abort.signal);
         const best = r.top[0];
+        emit(run, 'progress', { generation: 0, bestWinRate: best?.result.winRate ?? 0, elapsedMs: 0, battles, budgetMs: sOpts.timeBudgetMs, phase: 'explain' });
         const explanations = best === r.baseline || !best.lineage.length ? [] : await explain(r.baseline, best, meta.teams, ev, Math.max(4, Math.round(sOpts.gamesPerOpponent)));
         run.summary = { runId: run.id, startedAt: run.startedAt, minutes, battles, metaCachedAt: meta.cachedAt,
           meta: meta.teams.map((m) => ({ id: m.id, label: m.label, weight: m.weight })), baseline: view(r.baseline),
           top: r.top.filter((c) => c !== r.baseline).map(view), explanations: explanations.map((e) => e.text),
-          matchups: best ? matchupLines(r.baseline, best, meta.teams) : [], locks };
+          matchups: best ? matchupLines(r.baseline, best, meta.teams) : [], locks, notices };
         if (!run.summary.top.length) run.summary.top = [];
         saveRun({ startedAt: run.startedAt, summary: run.summary }, dataDir);
         run.status = 'done';
@@ -116,7 +132,7 @@ export function createServer(opts: { dataDir?: string; threads?: number; searchO
     const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname, m = req.method ?? 'GET';
     try {
-      if (m === 'POST' && p === '/api/team') { const b = await readBody(req); const r = parsePaste(b.paste ?? ''); return send(res, r.errors.length ? 400 : 200, { sets: r.team ?? [], errors: r.errors }); }
+      if (m === 'POST' && p === '/api/team') { const b = await readBody(req); const r = parsePaste(b.paste ?? ''); return send(res, r.errors.length ? 400 : 200, { sets: r.team ?? [], errors: r.errors, warnings: r.team ? statPointNotes(r.team) : [] }); }
       if (m === 'POST' && p === '/api/paste') { const b = await readBody(req); const sets: PokemonSet[] = Array.isArray(b.sets) ? b.sets : []; const errors = sets.length === 6 ? validateTeam(sets) : ['A team needs exactly 6 Pokémon']; return send(res, errors.length ? 400 : 200, { paste: toPaste(sets), errors }); }
       if (m === 'GET' && p === '/api/dexlists') { return send(res, 200, dexLists()); }
       if (m === 'GET' && p.startsWith('/api/species/')) {

@@ -82,6 +82,17 @@ describe('server', () => {
     expect(b.paste).toMatch(/30 SpA/);
   });
 
+  it('warns about missing stat points and fills them for the search', async () => {
+    const bare = legal.replace(/^EVs:.*\r?\n/gm, '');
+    const t = await (await fetch(`${base}/api/team`, { method: 'POST', body: JSON.stringify({ paste: bare }) })).json();
+    expect(t.warnings.length).toBe(6);
+    const res = await fetch(`${base}/api/search`, { method: 'POST', body: JSON.stringify({ paste: bare, locks: Array(6).fill('full'), timeBudgetMin: 0.05 }) });
+    const { runId } = await res.json();
+    const done = (await events(runId)).find((e) => e.event === 'done')!;
+    expect(done.data.notices.length).toBe(6);
+    expect(done.data.notices[0]).toMatch(/Heatran/);
+  }, 60000);
+
   it('serves the app page and 404s outside public/', async () => {
     const res = await fetch(`${base}/`);
     expect(res.status).toBe(200);
