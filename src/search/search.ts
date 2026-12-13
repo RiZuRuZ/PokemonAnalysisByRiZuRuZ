@@ -1,4 +1,4 @@
-import { dex, PokemonSet } from '../engine/showdown';
+import { dex, PokemonSet, validateTeam } from '../engine/showdown';
 import { TunerTeam, teamKey } from '../team/team';
 import { MetaTeam, UsageTable } from '../meta/types';
 import { Evaluator, EvalResult } from '../eval/evaluate';
@@ -39,6 +39,39 @@ export function pickDiverse<T extends { team: TunerTeam }>(ranked: T[], n: numbe
     }
   }
   return out;
+}
+
+/** `team` with one change from the baseline undone. */
+export function revertChange(team: PokemonSet[], base: PokemonSet[], c: Change): PokemonSet[] {
+  const t: PokemonSet[] = JSON.parse(JSON.stringify(team));
+  const b = base[c.slot], dst = t[c.slot];
+  switch (c.kind) {
+    case 'species': t[c.slot] = JSON.parse(JSON.stringify(b)); break;
+    case 'item': dst.item = b.item; break;
+    case 'ability': dst.ability = b.ability; break;
+    case 'nature': dst.nature = b.nature; break;
+    case 'statPoints': dst.evs = { ...b.evs }; break;
+    case 'move': { const i = dst.moves.findIndex((m) => dex.toID(m) === dex.toID(c.to)); if (i >= 0) dst.moves[i] = c.from; break; }
+  }
+  return t;
+}
+
+/**
+ * Undo, one at a time, the changes that do not pull their weight: a change stays only if the team does more than
+ * `margin` worse without it. Stops at `deadline`. Returns the trimmed team and its screening result.
+ */
+export async function pruneChanges(team: TunerTeam, baseline: TunerTeam, meta: MetaTeam[], ev: Evaluator, games: number, seed: number,
+  deadline: number, margin = 0.01): Promise<{ team: TunerTeam; result: EvalResult; battles: number }> {
+  let cur = team, curRes = await ev.evaluate(team.sets, meta, games, seed), battles = meta.length * games;
+  for (const c of diffTeams(baseline.sets, team.sets)) {
+    if (Date.now() >= deadline) break;
+    const sets = revertChange(cur.sets, baseline.sets, c);
+    if (validateTeam(sets).length || teamKey(sets) === teamKey(cur.sets)) continue;
+    const r = await ev.evaluate(sets, meta, games, seed);
+    battles += meta.length * games;
+    if (r.winRate >= curRes.winRate - margin) { cur = { sets, locks: cur.locks }; curRes = r; }
+  }
+  return { team: cur, result: curRes, battles };
 }
 
 /** Net differences from `base` to `next`, slot by slot (a species swap is one change). */
@@ -121,6 +154,19 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
     pop = next;
   }
   const ranked = [...pool.values()].sort((a, b) => b.result.winRate - a.result.winRate);
+  // five real alternatives: each differs from the ones above it by 2+ Pokémon where the search found such teams
+  let topTeams = pickDiverse(ranked, 5, 2).map((c) => c.team);
+  // drop hitchhiking changes (kept by luck during the search) from the finalists, within a share of the time left
+  if (!signal?.aborted) {
+    const pruneDeadline = Date.now() + Math.max(0, opts.timeBudgetMs - (Date.now() - t0)) * 0.35;
+    const pruned: TunerTeam[] = [];
+    for (const t of topTeams) {
+      const p = await pruneChanges(t, baseline, meta, ev, opts.gamesPerOpponent, screenSeed, pruneDeadline);
+      battles += p.battles;
+      if (!pruned.some((q) => teamKey(q.sets) === teamKey(p.team.sets))) pruned.push(p.team);
+    }
+    topTeams = pruned;
+  }
   // Scale the final games to what the measured speed allows in the reserved share (never more than asked, at least a few).
   const msPerBattle = battles ? (Date.now() - t0) / battles : 0;
   if (msPerBattle > 0) {
@@ -141,8 +187,6 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
       if (fitLook >= 2) { finalLookahead = true; finalGames = Math.min(opts.finalGamesPerOpponent, fitLook); }
     }
   }
-  // five real alternatives: each differs from the ones above it by 2+ Pokémon where the search found such teams
-  const topTeams = pickDiverse(ranked, 5, 2).map((c) => c.team);
   if (!topTeams.length) topTeams.push(baseline);
   const top = [] as Candidate[];
   const steps = topTeams.length + 1;

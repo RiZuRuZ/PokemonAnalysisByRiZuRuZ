@@ -1,5 +1,6 @@
 import { dex, PokemonSet, validateTeam } from '../engine/showdown';
 import { TunerTeam } from '../team/team';
+import { newProblems } from '../team/sanity';
 import { MetaTeam, UsageTable } from '../meta/types';
 
 export type ChangeKind = 'species' | 'item' | 'ability' | 'move' | 'nature' | 'statPoints';
@@ -72,6 +73,22 @@ function mutateOnce(sets: PokemonSet[], slot: number, kinds: ChangeKind[], usage
       const from = set.nature; set.nature = to; return { slot, kind, from, to };
     }
     case 'statPoints': {
+      if (r() < 0.5) {
+        // a spread with a purpose instead of a small random shift
+        const atks = set.moves.map((m) => dex.moves.get(m)).filter((m) => m.exists && m.category !== 'Status');
+        const phys = atks.filter((m) => m.category === 'Physical').length;
+        const main = atks.length === 0 ? null : phys * 2 >= atks.length ? 'atk' : 'spa';
+        const zero = { hp: 0, atk: 0, def: 0, spa: 0, spd: 0, spe: 0 };
+        const templates: PokemonSet['evs'][] = main
+          ? [{ ...zero, [main]: 32, spe: 32, hp: 2 }, { ...zero, hp: 32, [main]: 32, spd: 2 }, { ...zero, hp: 32, [main]: 32, def: 2 },
+            { ...zero, hp: 32, spe: 32, [main]: 2 }, { ...zero, hp: 2, [main]: 32, spe: 32 }]
+          : [{ ...zero, hp: 32, def: 17, spd: 17 }, { ...zero, hp: 32, spe: 32, def: 2 }, { ...zero, hp: 32, def: 2, spd: 32 }];
+        const options = templates.filter((t) => spText(t) !== spText(set.evs));
+        if (!options.length) return null;
+        const from = spText(set.evs);
+        set.evs = { ...pick(options, r) };
+        return { slot, kind, from, to: spText(set.evs) };
+      }
       const amount = 4 + Math.floor(r() * 5);
       const donors = STATS.filter((k) => set.evs[k] > 0), takers = STATS.filter((k) => set.evs[k] < 32);
       if (!donors.length || !takers.length) return null;
@@ -108,6 +125,8 @@ export function mutate(team: TunerTeam, usage: UsageTable, meta: MetaTeam[], r: 
       const c = mutateOnce(sets, slot, kinds, usage, meta, r);
       if (c) changes.push(c);
     }
+    // no change may make a set worse-formed (3 Dragon attacks, Choice item + Protect, Atk points on a special attacker...)
+    if (changes.length && sets.some((s, i) => newProblems(team.sets[i].species === s.species ? team.sets[i] : s, s).length)) continue;
     if (changes.length && validateTeam(sets).length === 0) return { team: { sets, locks: [...team.locks] }, changes };
   }
   return { team, changes: [] };

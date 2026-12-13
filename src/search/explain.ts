@@ -1,7 +1,7 @@
 import { dex, PokemonSet, validateTeam } from '../engine/showdown';
 import { MetaTeam } from '../meta/types';
 import { Change } from './mutate';
-import { Candidate } from './search';
+import { Candidate, revertChange } from './search';
 
 interface EvaluatorLike { evaluate(team: PokemonSet[], meta: MetaTeam[], games: number, seedBase: number): Promise<{ winRate: number }> }
 
@@ -23,18 +23,22 @@ export function applyChange(base: PokemonSet[], c: Change, best: PokemonSet[]): 
   return t;
 }
 
-/** "Possible solutions": each change from baseline to best, tested alone against the baseline, best first. */
+/**
+ * "Possible solutions": what each change from baseline to best is worth inside the best team (the best team's win
+ * rate minus the same team with only that change undone), biggest first. Changes that only help together still
+ * show their real share this way.
+ */
 export async function explain(baseline: Candidate, best: Candidate, meta: MetaTeam[], ev: EvaluatorLike, games: number, seedBase = 424242):
   Promise<{ change: Change; delta: number; text: string }[]> {
-  const base = await ev.evaluate(baseline.team.sets, meta, games, seedBase);
+  const full = await ev.evaluate(best.team.sets, meta, games, seedBase);
   const out: { change: Change; delta: number; text: string }[] = [];
   for (const c of best.lineage) {
     const who = c.kind === 'species' ? `Slot ${c.slot + 1}` : baseline.team.sets[c.slot].species;
     const label = `${who}: ${WORD[c.kind]} ${c.from} → ${c.to}`;
-    const t = applyChange(baseline.team.sets, c, best.team.sets);
+    const t = revertChange(best.team.sets, baseline.team.sets, c);
     if (validateTeam(t).length) { out.push({ change: c, delta: Number.NEGATIVE_INFINITY, text: `${label}: only works together with the other changes` }); continue; }
     const r = await ev.evaluate(t, meta, games, seedBase);
-    const delta = r.winRate - base.winRate;
+    const delta = full.winRate - r.winRate;
     out.push({ change: c, delta, text: `${label}: ${pct(delta)} win rate` });
   }
   return out.sort((a, b) => b.delta - a.delta);
