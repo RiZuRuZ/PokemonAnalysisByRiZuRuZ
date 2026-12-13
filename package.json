@@ -1,0 +1,21 @@
+{
+  "name": "champions-team-tuner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "test": "vitest run",
+    "start": "tsx bin/tuner.ts",
+    "postinstall": "cd node_modules/pokemon-showdown && node build"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "pokemon-showdown": "github:smogon/pokemon-showdown#24c80eefdadc02bbcac1d3a3e69c9f89dad244f7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
