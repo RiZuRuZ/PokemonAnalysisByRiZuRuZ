@@ -5,7 +5,8 @@ import { Evaluator, EvalResult } from '../eval/evaluate';
 import { mutate, crossover, Change } from './mutate';
 import { rng } from '../battle/player';
 
-export interface SearchOptions { timeBudgetMs: number; population: number; elite: number; gamesPerOpponent: number; finalGamesPerOpponent: number; seed: number }
+export interface SearchOptions { timeBudgetMs: number; population: number; elite: number; gamesPerOpponent: number; finalGamesPerOpponent: number; seed: number;
+  /** re-check the finalists with the lookahead AI when time allows (default true) */ lookaheadFinal?: boolean }
 export interface Candidate { team: TunerTeam; result: EvalResult; lineage: Change[] }
 export interface Progress { generation: number; best: Candidate; elapsedMs: number; battles: number; phase?: 'search' | 'final'; step?: number; steps?: number }
 
@@ -13,6 +14,32 @@ export const DEFAULT_SEARCH: Omit<SearchOptions, 'timeBudgetMs' | 'seed'> = { po
 
 const STATS = ['hp', 'atk', 'def', 'spa', 'spd', 'spe'] as const;
 const sp = (e: PokemonSet['evs']) => STATS.filter((k) => e[k]).map((k) => `${k.toUpperCase()} ${e[k]}`).join(' / ');
+
+/** The six species, ignoring order and sets. */
+export function lineupOf(sets: PokemonSet[]): string[] { return sets.map((x) => dex.toID(x.species)).sort(); }
+
+/** How many Pokémon of `a` are not in `b`. */
+export function speciesDiff(a: PokemonSet[], b: PokemonSet[]): number {
+  const lb = lineupOf(b);
+  return lineupOf(a).filter((x) => { const i = lb.indexOf(x); if (i < 0) return true; lb.splice(i, 1); return false; }).length;
+}
+
+/**
+ * Up to `n` candidates from a best-first list, as different from each other as possible: first only teams that differ
+ * by at least `minDiff` Pokémon from every one already picked (and from `avoid`), then relaxing to 1, then to any.
+ */
+export function pickDiverse<T extends { team: TunerTeam }>(ranked: T[], n: number, minDiff = 2, avoid: PokemonSet[][] = []): T[] {
+  const out: T[] = [];
+  for (let need = minDiff; need >= 0 && out.length < n; need--) {
+    for (const c of ranked) {
+      if (out.length >= n) break;
+      if (out.includes(c)) continue;
+      const others = [...out.map((o) => o.team.sets), ...(need > 0 ? avoid : [])];
+      if (others.every((o) => speciesDiff(c.team.sets, o) >= need)) out.push(c);
+    }
+  }
+  return out;
+}
 
 /** Net differences from `base` to `next`, slot by slot (a species swap is one change). */
 export function diffTeams(base: PokemonSet[], next: PokemonSet[]): Change[] {
@@ -38,8 +65,8 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
   const t0 = Date.now();
   const r = rng(opts.seed);
   const screenSeed = opts.seed * 7919 + 1, finalSeed = opts.seed * 7919 + 1000003;
-  let finalGames = opts.finalGamesPerOpponent;
-  const finalOf = async (team: TunerTeam): Promise<Candidate> => ({ team, result: await ev.evaluate(team.sets, meta, finalGames, finalSeed), lineage: diffTeams(baseline.sets, team.sets) });
+  let finalGames = opts.finalGamesPerOpponent, finalLookahead = false;
+  const finalOf = async (team: TunerTeam): Promise<Candidate> => ({ team, result: await ev.evaluate(team.sets, meta, finalGames, finalSeed, finalLookahead), lineage: diffTeams(baseline.sets, team.sets) });
   // The final re-check (top 5 + baseline) and the explanations after it must fit in the budget too: keep a quarter of it for them.
   const FINAL_SHARE = 0.25, FINAL_CANDIDATES = 6;
   const searchDeadline = opts.timeBudgetMs * (1 - FINAL_SHARE);
@@ -74,10 +101,17 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
     generation++;
     if (ranked.length) onProgress({ generation, best: ranked[0], elapsedMs: Date.now() - t0, battles });
     if (outOfTime()) break;
-    const elite = ranked.slice(0, opts.elite);
-    const parents = ranked.slice(0, Math.max(opts.elite * 2, 4));
+    // keep several different team cores alive instead of letting one lineup take over every slot
+    const elite = pickDiverse(ranked, opts.elite, 1);
+    const parents = pickDiverse(ranked, Math.max(opts.elite * 2, 4), 1);
     const select = () => { const a = parents[Math.floor(r() * parents.length)], b = parents[Math.floor(r() * parents.length)]; return a.result.winRate >= b.result.winRate ? a : b; };
     const next: TunerTeam[] = [];
+    // a couple of fresh starts from the original team each generation, so new cores keep appearing
+    for (let i = 0; next.length < 2 && i < 20; i++) {
+      const fresh = mutate(mutate(baseline, usage, meta, r).team, usage, meta, r).team;
+      const k = teamKey(fresh.sets);
+      if (!seen.has(k)) { seen.add(k); next.push(fresh); }
+    }
     for (let i = 0; next.length < opts.population - elite.length && i < opts.population * 10; i++) {
       const child = mutate(crossover(select().team, select().team, r), usage, meta, r).team;
       const k = teamKey(child.sets);
@@ -93,8 +127,22 @@ export async function runSearch(baseline: TunerTeam, meta: MetaTeam[], usage: Us
     const reserveMs = Math.max(0, opts.timeBudgetMs - (Date.now() - t0)) * 0.8;
     const fit = Math.floor(reserveMs / (msPerBattle * FINAL_CANDIDATES * Math.max(1, meta.length)));
     finalGames = Math.max(Math.min(4, opts.finalGamesPerOpponent), Math.min(opts.finalGamesPerOpponent, fit));
+    // The re-check plays with the deeper (lookahead) AI when the remaining time allows at least 2 games per opponent:
+    // time a few of its games first, since it is much slower than the search's quick AI.
+    // (skip even the timing when a rough guess, ~50x the quick AI, already says it will not fit)
+    const guessFits = Math.max(0, opts.timeBudgetMs - (Date.now() - t0)) * 0.8 >= msPerBattle * 50 * (8 + 2 * FINAL_CANDIDATES * meta.length);
+    if (!signal?.aborted && opts.lookaheadFinal !== false && guessFits) {
+      const probe = meta.slice(0, Math.min(meta.length, 8));
+      const p0 = Date.now();
+      await ev.evaluate(baseline.sets, probe, 1, finalSeed + 17, true);
+      const lookMs = (Date.now() - p0) / Math.max(1, probe.length);
+      const left = Math.max(0, opts.timeBudgetMs - (Date.now() - t0)) * 0.8;
+      const fitLook = Math.floor(left / (lookMs * FINAL_CANDIDATES * Math.max(1, meta.length)));
+      if (fitLook >= 2) { finalLookahead = true; finalGames = Math.min(opts.finalGamesPerOpponent, fitLook); }
+    }
   }
-  const topTeams = ranked.slice(0, 5).map((c) => c.team);
+  // five real alternatives: each differs from the ones above it by 2+ Pokémon where the search found such teams
+  const topTeams = pickDiverse(ranked, 5, 2).map((c) => c.team);
   if (!topTeams.length) topTeams.push(baseline);
   const top = [] as Candidate[];
   const steps = topTeams.length + 1;

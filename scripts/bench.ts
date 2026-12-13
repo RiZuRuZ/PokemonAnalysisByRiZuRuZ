@@ -1,6 +1,6 @@
 /**
  * Bot benchmark: new HeuristicBot vs the frozen LegacyBot on the bundled meta snapshot.
- * Usage: npx tsx scripts/bench.ts [games=200]
+ * Usage: [NEW_BOT=heuristic|look1|look2|legacy] [OLD_BOT=legacy|...] npx tsx scripts/bench.ts [games=200]
  * Each pairing is played twice with sides swapped. Prints new-bot score, Protect share and turns.
  */
 import { HeuristicBot } from '../src/bot/heuristic';
@@ -8,9 +8,15 @@ import { LegacyBot } from '../src/bot/legacy';
 import { runBattleSync } from '../src/battle/runner';
 import { loadSnapshot } from '../src/meta/store';
 import { Bot } from '../src/battle/player';
+import { LookaheadBot, LOOKAHEAD_1, LOOKAHEAD_2 } from '../src/bot/lookahead';
+
+const bots: Record<string, (seed: number) => Bot> = {
+  legacy: () => new LegacyBot(), heuristic: () => new HeuristicBot(), nopred: () => new HeuristicBot(false),
+  look1: (s) => new LookaheadBot(LOOKAHEAD_1, s), look2: (s) => new LookaheadBot(LOOKAHEAD_2, s),
+};
 
 const games = Number(process.argv[2] ?? 200);
-const make = (process.env.NEW_BOT === 'legacy' ? () => new LegacyBot() : () => new HeuristicBot()) as () => Bot;
+const make = bots[process.env.NEW_BOT ?? 'heuristic'], makeOld = bots[process.env.OLD_BOT ?? 'legacy'];
 const teams = loadSnapshot().teams.map((t) => t.sets);
 let score = 0, turns = 0, n = 0, errors = 0;
 const moves = { new: 0, newProtect: 0, old: 0, oldProtect: 0 }, fails = { new: 0, old: 0 };
@@ -19,7 +25,7 @@ const t0 = Date.now();
 for (let g = 0; g < games; g++) {
   const a = teams[(g * 7) % teams.length], b = teams[(g * 13 + 5) % teams.length];
   const newIsP1 = g % 2 === 0;
-  const r = runBattleSync(newIsP1 ? a : b, newIsP1 ? b : a, newIsP1 ? make() : new LegacyBot(), newIsP1 ? new LegacyBot() : make(),
+  const r = runBattleSync(newIsP1 ? a : b, newIsP1 ? b : a, newIsP1 ? make(g) : makeOld(g + 1), newIsP1 ? makeOld(g + 1) : make(g),
     [g, 11, 23, 37], { keepLog: true });
   score += newIsP1 ? r.result : 1 - r.result; turns += r.turns; n++; errors += r.choiceErrors;
   const newSide = newIsP1 ? 'p1' : 'p2';

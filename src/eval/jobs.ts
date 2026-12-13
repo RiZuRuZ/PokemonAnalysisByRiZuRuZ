@@ -1,8 +1,11 @@
 import { PokemonSet } from '../engine/showdown';
 import { runBattleSync } from '../battle/runner';
 import { HeuristicBot } from '../bot/heuristic';
+import { LookaheadBot, LOOKAHEAD_1 } from '../bot/lookahead';
+import { Bot } from '../battle/player';
 
-export interface Job { a: PokemonSet[]; b: PokemonSet[]; seed: number[]; flip: boolean; keepLog?: boolean }
+/** lookahead: both sides use the slower LookaheadBot (final re-check and replays). */
+export interface Job { a: PokemonSet[]; b: PokemonSet[]; seed: number[]; flip: boolean; keepLog?: boolean; lookahead?: boolean }
 export interface JobResult { result: number; turns: number; log?: string; crashed?: boolean }
 
 /** One battle; `flip` puts our team on side 2 so neither side's position biases the result. Result is from our team's view. */
@@ -14,8 +17,9 @@ export function runJob(j: Job): JobResult {
 }
 
 function play(j: Job): JobResult {
+  const bot = (side: number): Bot => (j.lookahead ? new LookaheadBot(LOOKAHEAD_1, (j.seed[0] ?? 0) * 2 + side + 1) : new HeuristicBot());
   const r = j.flip
-    ? runBattleSync(j.b, j.a, new HeuristicBot(), new HeuristicBot(), j.seed, { keepLog: j.keepLog })
-    : runBattleSync(j.a, j.b, new HeuristicBot(), new HeuristicBot(), j.seed, { keepLog: j.keepLog });
+    ? runBattleSync(j.b, j.a, bot(0), bot(1), j.seed, { keepLog: j.keepLog })
+    : runBattleSync(j.a, j.b, bot(0), bot(1), j.seed, { keepLog: j.keepLog });
   return { result: j.flip ? 1 - r.result : r.result, turns: r.turns, log: r.log };
 }

@@ -4,7 +4,8 @@ import { BattleView } from './view';
 export type AnyObject = Record<string, any>;
 export interface Bot {
   teamPreview(req: AnyObject, own: PokemonSet[], foe: PokemonSet[]): string;
-  choose(req: AnyObject, view: BattleView): string;
+  /** `battle` is the live Showdown battle, for bots that look ahead by simulating a copy; never change it. */
+  choose(req: AnyObject, view: BattleView, battle?: any): string;
 }
 
 /** Small deterministic RNG (mulberry32) so bots are reproducible. */

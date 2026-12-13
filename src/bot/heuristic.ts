@@ -63,7 +63,7 @@ function willFail(id: string, me: MonView, view: BattleView): boolean {
 }
 
 /** What one of our Pokémon plans to do this turn; the partner reads it to combine (Fake Out + setup, Follow Me, focus fire, Helping Hand). */
-interface SlotPlan { choice: string; score: number; kind: 'attack' | 'protect' | 'setup' | 'redirect' | 'fakeout' | 'helpinghand' | 'support' | 'switch';
+export interface SlotPlan { choice: string; score: number; kind: 'attack' | 'protect' | 'setup' | 'redirect' | 'fakeout' | 'helpinghand' | 'support' | 'switch';
   target?: number; dmg?: number; spreadDmg?: number[] }
 
 /** What a foe is expected to do: which of our slots it hits and how hard (fraction of that Pokémon's max HP). */
@@ -115,11 +115,20 @@ function abuses(set: PokemonSet): string[] {
 
 /** A rule-based doubles player that reads what the foes are likely to do and combines its two Pokémon. */
 export class HeuristicBot implements Bot {
+  /** predictPreview: guess which four the foe brings (by running this same logic for them) and pick against those. */
+  constructor(private predictPreview = true) {}
+
   teamPreview(_req: AnyObject, own: PokemonSet[], foe: PokemonSet[]): string {
     const mine = own.map(monFromSet), theirs = foe.map(monFromSet);
     const field = { weather: '', terrain: '' };
-    const cover = mine.map((m) => theirs.reduce((sum, f) =>
-      sum + Math.min(1, Math.max(0, ...m.moves.map((mv) => avg(estimateDamage(m, f, mv, field, false))))), 0));
+    // the foe's likely four count fully, its likely leads count extra, the two it probably leaves home count a little
+    let weight = theirs.map(() => 1);
+    if (this.predictPreview) {
+      const order = new HeuristicBot(false).teamPreview(_req, foe, own).slice(5).split('').map((c) => Number(c) - 1);
+      weight = theirs.map((_f, i) => (order.indexOf(i) < 0 ? 0.3 : order.indexOf(i) < 2 ? 1.4 : 1));
+    }
+    const cover = mine.map((m) => theirs.reduce((sum, f, j) =>
+      sum + weight[j] * Math.min(1, Math.max(0, ...m.moves.map((mv) => avg(estimateDamage(m, f, mv, field, false))))), 0));
     const setters = own.map(settersOf), abusers = own.map(abuses);
     const slow = mine.map((m) => m.stats.spe < 90);
     const trSetters = own.filter((_s, i) => setters[i].includes('trickroom')).length;
@@ -163,26 +172,45 @@ export class HeuristicBot implements Bot {
 
   choose(req: AnyObject, view: BattleView): string {
     if (req.forceSwitch) return forcedSwitches(req, (opts) => this.bestSwitch(opts, req, view));
+    return this.plan(req, view).choice;
+  }
+
+  /** The chosen joint choice, plus every option each slot weighed (best first) for a lookahead to re-rank. */
+  plan(req: AnyObject, view: BattleView): { choice: string; perSlot: SlotPlan[][] } {
     const active = req.active as AnyObject[];
     const sideActive = (req.side.pokemon as AnyObject[]).filter((p) => p.active);
     // Tatsugiri inside Dondozo (Commander) cannot act: Showdown flags it on the side list, not on req.active
     const live = (slot: number) => !!view.me.active[slot] && !active[slot]?.commanding && !sideActive[slot]?.commanding;
     // pass 1: each slot alone; pass 2: each slot knowing what the partner plans
+    this.collect = null;
     const solo = active.map((a, slot) => (live(slot) ? this.chooseSlot(a, slot, view, req, new Set(), null) : null));
     const switchedTo = new Set<number>();
     const plans: (SlotPlan | null)[] = [];
+    const perSlot: SlotPlan[][] = active.map(() => []);
     active.forEach((a, slot) => {
-      if (!live(slot)) { plans.push(null); return; }
+      if (!live(slot)) { plans.push(null); perSlot[slot].push({ choice: 'pass', score: 0, kind: 'support' }); return; }
       const partner = slot === 0 ? solo[1] : plans[0];
-      plans.push(this.chooseSlot(a, slot, view, req, switchedTo, partner));
+      this.collect = perSlot[slot];
+      const p = this.chooseSlot(a, slot, view, req, switchedTo, partner);
+      this.collect = null;
+      if (!perSlot[slot].some((x) => x.choice === p.choice)) perSlot[slot].push(p);
+      plans.push(p);
     });
+    for (const list of perSlot) list.sort((x, y) => y.score - x.score);
+    return { choice: this.withMega(req, plans.map((p) => p?.choice ?? 'pass')), perSlot };
+  }
+
+  /** Adds ' mega' to the first slot that may Mega Evolve (one per battle, saved for the best Mega). */
+  withMega(req: AnyObject, choices: string[]): string {
+    const active = req.active as AnyObject[];
     let megaUsed = false;
-    return plans.map((p, slot) => {
-      if (!p) return 'pass';
-      if (p.choice.startsWith('move') && active[slot].canMegaEvo && !megaUsed && this.megaAllowed(req, slot)) { megaUsed = true; return p.choice + ' mega'; }
-      return p.choice;
+    return choices.map((c, slot) => {
+      if (c.startsWith('move') && active[slot]?.canMegaEvo && !megaUsed && this.megaAllowed(req, slot)) { megaUsed = true; return c + ' mega'; }
+      return c;
     }).join(', ');
   }
+
+  private collect: SlotPlan[] | null = null;
 
   /** Only one Mega per battle: save it for the brought Pokémon whose Mega gains most, unless that one has fainted. */
   private megaAllowed(req: AnyObject, slot: number): boolean {
@@ -240,7 +268,7 @@ export class HeuristicBot implements Bot {
     const foes = view.foe.active;
     const allyTarget = `-${2 - slot}`;
     let best: SlotPlan = { choice: 'move 1', score: -Infinity, kind: 'attack' };
-    const consider = (p: SlotPlan) => { if (p.score > best.score) best = p; };
+    const consider = (p: SlotPlan) => { this.collect?.push(p); if (p.score > best.score) best = p; };
     // locked into a move (charging, Outrage...): Showdown takes it without a target
     if ((a.moves as AnyObject[]).length === 1 && !a.moves[0].target) return { choice: 'move 1', score: 0.5, kind: 'attack' };
 

@@ -30,7 +30,7 @@ export function runBattleSync(a: PokemonSet[], b: PokemonSet[], botA: Bot, botB:
       const req = side.activeRequest;
       let choice: string;
       try {
-        choice = state === 'teampreview' ? bots[i].teamPreview(req, teams[i], teams[1 - i]) : bots[i].choose(req, makeView(battle, i));
+        choice = state === 'teampreview' ? bots[i].teamPreview(req, teams[i], teams[1 - i]) : bots[i].choose(req, makeView(battle, i), battle);
       } catch { choice = 'default'; choiceErrors++; }
       if (!battle.choose(side.id, choice)) {
         choiceErrors++;

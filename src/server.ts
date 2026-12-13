@@ -98,7 +98,7 @@ export function createServer(opts: { dataDir?: string; threads?: number; searchO
     const c: CandidateView | undefined = cand === 0 ? s.baseline : s.top[cand - 1];
     const o = run.meta.findIndex((m) => m.id === metaId);
     if (!c || o < 0) return null;
-    const r = runJob({ a: c.sets, b: run.meta[o].sets, seed: seedFor(7, o, 0), flip: false, keepLog: true });
+    const r = runJob({ a: c.sets, b: run.meta[o].sets, seed: seedFor(7, o, 0), flip: false, keepLog: true, lookahead: true });
     const log = (r.log ?? '').replace(/<\//g, '<\\/');
     const title = `${cand === 0 ? 'Your original team' : '#' + cand} vs ${run.meta[o].label}`.replace(/</g, '&lt;');
     return `<!DOCTYPE html><meta charset="utf-8"><title>${title}</title>

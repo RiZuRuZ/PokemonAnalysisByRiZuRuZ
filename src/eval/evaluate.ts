@@ -89,12 +89,12 @@ export class Evaluator {
     return parts.flat();
   }
 
-  async evaluate(team: PokemonSet[], meta: MetaTeam[], gamesPerOpponent: number, seedBase: number): Promise<EvalResult> {
-    const key = `${teamKey(team)}|${meta.map((m) => m.id + ':' + m.weight).join(',')}|${gamesPerOpponent}|${seedBase}`;
+  async evaluate(team: PokemonSet[], meta: MetaTeam[], gamesPerOpponent: number, seedBase: number, lookahead = false): Promise<EvalResult> {
+    const key = `${teamKey(team)}|${meta.map((m) => m.id + ':' + m.weight).join(',')}|${gamesPerOpponent}|${seedBase}|${lookahead}`;
     const hit = this.cache.get(key);
     if (hit) return hit;
     const jobs: Job[] = [];
-    meta.forEach((m, o) => { for (let g = 0; g < gamesPerOpponent; g++) jobs.push({ a: team, b: m.sets, seed: seedFor(seedBase, o, g), flip: g % 2 === 1 }); });
+    meta.forEach((m, o) => { for (let g = 0; g < gamesPerOpponent; g++) jobs.push({ a: team, b: m.sets, seed: seedFor(seedBase, o, g), flip: g % 2 === 1, lookahead }); });
     const results = await this.run(jobs);
     const perOpponent = meta.map((m, o) => {
       const rs = results.slice(o * gamesPerOpponent, (o + 1) * gamesPerOpponent);
