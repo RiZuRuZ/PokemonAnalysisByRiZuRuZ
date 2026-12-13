@@ -38,14 +38,20 @@ export function parsePokemonZoneTournament(html: string, info: { title: string; 
     if (place > 16) return;
     const player = card.find('.champs-team-card__name').text().trim();
     const label = `${player} #${place} ${info.title}`.trim();
-    const paste = (card.find('[data-paste]').attr('data-paste') ?? '').replace(/[’‘]/g, "'");
-    let sets = null;
-    try { sets = Teams.import(paste); } catch { sets = null; }
-    if (!sets || sets.length !== 6) { warnings.push(`${label}: could not read a 6-Pokémon team, skipped`); return; }
-    const filled = normalizeSets(sets).map((s) => fillStatPoints(s, {}));
-    const problems = validateTeam(filled);
-    if (problems.length) { warnings.push(`${label}: ${problems[0]} (skipped)`); return; }
-    teams.push({ id: 'pz-' + teamKey(filled), source: 'pokemon-zone', label, sets: filled, weight: placingWeight(place), date: info.date });
+    const paste = card.find('[data-paste]').attr('data-paste') ?? '';
+    const r = teamFromPaste(paste, label, place, info.date);
+    if (r.team) teams.push(r.team); else warnings.push(r.warning!);
   });
   return { teams, warnings };
+}
+
+/** One tournament team (Showdown paste, no stat points) → a legal MetaTeam with filled stat points, or a warning. */
+export function teamFromPaste(paste: string, label: string, place: number, date: string): { team?: MetaTeam; warning?: string } {
+  let sets = null;
+  try { sets = Teams.import(paste.replace(/[’‘]/g, "'")); } catch { sets = null; }
+  if (!sets || sets.length !== 6) return { warning: `${label}: could not read a 6-Pokémon team, skipped` };
+  const filled = normalizeSets(sets).map((s) => fillStatPoints(s, {}));
+  const problems = validateTeam(filled);
+  if (problems.length) return { warning: `${label}: ${problems[0]} (skipped)` };
+  return { team: { id: 'pz-' + teamKey(filled), source: 'pokemon-zone', label, sets: filled, weight: placingWeight(place), date } };
 }

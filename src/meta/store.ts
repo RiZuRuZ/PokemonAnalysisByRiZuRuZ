@@ -3,7 +3,7 @@ import * as path from 'path';
 import { parsePaste, teamKey } from '../team/team';
 import { MetaTeam, UsageTable } from './types';
 import { buildUsage } from './spreads';
-import { parsePokemonZoneList, parsePokemonZoneTournament, PZ_LIST } from './pokemonzone';
+import { parsePokemonZoneList, parsePokemonZoneTournament, PZ_LIST, teamFromPaste } from './pokemonzone';
 
 export interface MetaData { teams: MetaTeam[]; usage: UsageTable; cachedAt: string }
 
@@ -60,8 +60,12 @@ export async function refreshMeta(opts: { maxTournaments: number; fetch?: (url: 
     const userTeams = (old?.teams ?? []).filter((t) => t.source === 'user');
     return { ...save(dir, [...byId.values(), ...userTeams], new Date().toISOString()), warnings };
   } catch (e) {
-    if (old) return { ...old, warnings: [...warnings, `Could not refresh (${(e as Error).message}); using the cache from ${old.cachedAt}.`] };
-    return { teams: [], usage: {}, cachedAt: '', warnings: [...warnings, `Could not fetch meta teams (${(e as Error).message}). Paste opponent teams by hand to run a search.`] };
+    const why = (e as Error).message;
+    if (old?.teams.some((t) => t.source !== 'user')) return { ...old, warnings: [...warnings, `Could not refresh (${why}); using the cached teams downloaded ${old.cachedAt.slice(0, 10)}.`] };
+    const snap = loadSnapshot();
+    const userTeams = (old?.teams ?? []).filter((t) => t.source === 'user');
+    return { ...save(dir, [...snap.teams, ...userTeams], snap.date), warnings: [...warnings,
+      `Could not download from pokemon-zone (${why}). Using the built-in set of ${snap.teams.length} Reg M-D tournament teams from ${snap.date.slice(0, 10)} instead.`] };
   }
 }
 
@@ -80,4 +84,29 @@ export function removeMetaTeam(id: string, dataDir = defaultDataDir()): void {
   const old = loadMeta(dataDir);
   if (!old) return;
   save(dataDir, old.teams.filter((t) => t.id !== id), old.cachedAt);
+}
+
+interface SnapshotTournament { t: string; d: string; teams: string[] }
+
+/** Reg M-D tournament teams shipped with the app (top cuts listed on pokemon-zone, Dec 2026), used when the site can't be reached. */
+export function loadSnapshot(): { teams: MetaTeam[]; date: string } {
+  const data: SnapshotTournament[] = JSON.parse(fs.readFileSync(path.join(__dirname, 'snapshot.json'), 'utf8'));
+  const byId = new Map<string, MetaTeam>();
+  let newest = '';
+  for (const t of data) {
+    const date = new Date(t.d + ' UTC');
+    const iso = isNaN(+date) ? '' : date.toISOString();
+    if (iso > newest) newest = iso;
+    for (const entry of t.teams) {
+      // compact form "place~player~line/line/…"; a set starts at the line right before its "Ability:" line
+      const [place, player, ...rest] = entry.split('~');
+      const lines = rest.join('~').split('/');
+      const paste = lines.map((l, i) => (i > 0 && lines[i + 1]?.startsWith('Ability:') ? '\n' + l : l)).join('\n');
+      const r = teamFromPaste(paste, `${player} #${place} ${t.t}`, Number(place) || 99, t.d);
+      if (!r.team) continue;
+      const prev = byId.get(r.team.id);
+      if (prev) prev.weight += r.team.weight; else byId.set(r.team.id, r.team);
+    }
+  }
+  return { teams: [...byId.values()], date: newest };
 }

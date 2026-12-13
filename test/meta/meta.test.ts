@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { parsePokemonZoneTournament, parsePokemonZoneList, placingWeight } from '../../src/meta/pokemonzone';
 import { fillStatPoints, buildUsage } from '../../src/meta/spreads';
-import { refreshMeta, loadMeta, addUserTeam } from '../../src/meta/store';
+import { refreshMeta, loadMeta, addUserTeam, loadSnapshot } from '../../src/meta/store';
 import { validateTeam } from '../../src/engine/showdown';
 
 const fx = (f: string) => fs.readFileSync(path.join(__dirname, '../fixtures', f), 'utf8');
@@ -72,10 +72,20 @@ describe('store', () => {
     expect(r.teams.length).toBe(3);
     expect(r.warnings.some((w) => w.includes('cache'))).toBe(true);
   });
-  it('with no cache and no network returns no teams and a warning', async () => {
-    const r = await refreshMeta({ maxTournaments: 5, fetch: async () => { throw new Error('offline'); }, dataDir: dir, delayMs: 0 });
-    expect(r.teams).toEqual([]);
-    expect(r.warnings.length).toBeGreaterThan(0);
+  it('with no cache and a blocked site uses the built-in snapshot and keeps pasted teams', async () => {
+    const mine = addUserTeam(fx('legal-team.txt'), 1.5, dir);
+    const r = await refreshMeta({ maxTournaments: 5, fetch: async (u) => { throw new Error(`HTTP 403 for ${u}`); }, dataDir: dir, delayMs: 0 });
+    expect(r.teams.filter((t) => t.source === 'pokemon-zone').length).toBeGreaterThanOrEqual(60);
+    expect(r.teams.some((t) => t.id === mine.id)).toBe(true);
+    expect(r.warnings.join(' ')).toMatch(/built-in/);
+    expect(loadMeta(dir)!.teams.length).toBe(r.teams.length);
+  });
+  it('the built-in snapshot holds legal, fully filled Reg M-D teams', () => {
+    const s = loadSnapshot();
+    expect(s.teams.length).toBeGreaterThanOrEqual(60);
+    for (const t of s.teams) { expect(t.sets.length).toBe(6); for (const x of t.sets) expect(Object.values(x.evs).reduce((a, b) => a + b, 0)).toBe(66); }
+    expect(s.teams[0].label).toMatch(/#1 /);
+    expect(s.date).toMatch(/2026/);
   });
   it('adds a pasted opponent team', () => {
     const t = addUserTeam(fx('legal-team.txt'), 1.5, dir);
