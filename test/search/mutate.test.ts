@@ -58,3 +58,14 @@ describe('crossover', () => {
     }
   });
 });
+
+describe('itemFits', () => {
+  it('keeps Mega Stones and signature items on their own Pokémon', async () => {
+    const { itemFits } = await import('../../src/search/mutate');
+    expect(itemFits('Whimsicott', 'Medichamite')).toBe(false);
+    expect(itemFits('Medicham', 'Medichamite')).toBe(true);
+    expect(itemFits('Charizard', 'Charizardite Y')).toBe(true);
+    expect(itemFits('Raichu', 'Light Ball')).toBe(false);
+    expect(itemFits('Whimsicott', 'Focus Sash')).toBe(true);
+  });
+});

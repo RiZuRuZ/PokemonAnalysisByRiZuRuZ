@@ -24,6 +24,20 @@ function fromUsage(map: Record<string, number> | undefined, fallback: string[], 
   return rest.length ? pick(rest, r) : null;
 }
 
+/** False for items that only work for certain Pokémon (Mega Stones, Light Ball, Thick Club...) on any other Pokémon. */
+export function itemFits(species: string, item: string): boolean {
+  const it = dex.items.get(item);
+  if (!it.exists) return true;
+  const sp = dex.species.get(species);
+  const names = [sp.name, sp.baseSpecies, sp.changesFrom].filter(Boolean) as string[];
+  if (it.megaStone) {
+    const stone = it.megaStone as string | Record<string, string>;
+    return typeof stone === 'string' ? names.includes(dex.species.get(stone).baseSpecies) : names.some((n) => n in stone);
+  }
+  if (Array.isArray(it.itemUser) && it.itemUser.length) return it.itemUser.some((u: string) => names.includes(u) || names.includes(dex.species.get(u).baseSpecies));
+  return true;
+}
+
 function spText(evs: PokemonSet['evs']): string { return STATS.filter((k) => evs[k]).map((k) => `${k.toUpperCase()} ${evs[k]}`).join(' / '); }
 
 function mutateOnce(sets: PokemonSet[], slot: number, kinds: ChangeKind[], usage: UsageTable, meta: MetaTeam[], r: Rand): Change | null {
@@ -34,7 +48,7 @@ function mutateOnce(sets: PokemonSet[], slot: number, kinds: ChangeKind[], usage
   const items = new Set(sets.filter((_s, i) => i !== slot).map((s) => dex.toID(s.item)));
   switch (kind) {
     case 'item': {
-      const to = fromUsage(u?.items, ALL_ITEMS, r, (k) => dex.toID(k) === dex.toID(set.item) || items.has(dex.toID(k)));
+      const to = fromUsage(u?.items, ALL_ITEMS, r, (k) => dex.toID(k) === dex.toID(set.item) || items.has(dex.toID(k)) || !itemFits(set.species, k));
       if (!to) return null;
       const from = set.item; set.item = to; return { slot, kind, from, to };
     }
