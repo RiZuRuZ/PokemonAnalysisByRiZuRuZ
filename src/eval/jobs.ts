@@ -16,8 +16,15 @@ export function runJob(j: Job): JobResult {
   }
 }
 
-function play(j: Job): JobResult {
+/** The two players of a job: always the same AI with the same settings on both sides (only the random seed differs). */
+export function botsFor(j: Job): [Bot, Bot] {
   const bot = (side: number): Bot => (j.lookahead ? new LookaheadBot(LOOKAHEAD_1, (j.seed[0] ?? 0) * 2 + side + 1) : new HeuristicBot());
+  return [bot(0), bot(1)];
+}
+
+function play(j: Job): JobResult {
+  const [p1, p2] = botsFor(j);
+  const bot = (side: number): Bot => (side === 0 ? p1 : p2);
   const r = j.flip
     ? runBattleSync(j.b, j.a, bot(0), bot(1), j.seed, { keepLog: j.keepLog })
     : runBattleSync(j.a, j.b, bot(0), bot(1), j.seed, { keepLog: j.keepLog });

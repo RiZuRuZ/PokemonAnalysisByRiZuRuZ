@@ -67,7 +67,7 @@ export interface SlotPlan { choice: string; score: number; kind: 'attack' | 'pro
   target?: number; dmg?: number; spreadDmg?: number[] }
 
 /** What a foe is expected to do: which of our slots it hits and how hard (fraction of that Pokémon's max HP). */
-interface FoeIntent { foe: number; hits: number[]; dmg: number[]; spread: boolean; fakeOut: boolean; fast: boolean[] }
+interface FoeIntent { foe: number; move: string; hits: number[]; dmg: number[]; spread: boolean; fakeOut: boolean; fast: boolean[] }
 
 const SETUP = new Set(['swordsdance', 'nastyplot', 'calmmind', 'dragondance', 'quiverdance', 'bulkup', 'shellsmash', 'irondefense',
   'coil', 'victorydance', 'tidyup', 'bellydrum', 'workup', 'growth', 'shiftgear', 'agility', 'rockpolish']);
@@ -154,6 +154,17 @@ export class HeuristicBot implements Bot {
       const drop = [...pick].filter((j) => j !== i && !abusers[j].includes(w)).sort((x, y) => score[x] - score[y])[0];
       if (drop !== undefined && score[setter] > score[drop] - 1.5) pick = pick.map((j) => (j === drop ? setter : j));
     }
+    // every foe we expect to face needs an answer in our four: swap in one if nobody hits it hard
+    const hit = (i: number, j: number) => Math.max(0, ...mine[i].moves.map((mv) => Math.min(1, avg(estimateDamage(mine[i], theirs[j], mv, field, false)))));
+    for (const j of theirs.map((_f, j) => j).filter((j) => weight[j] >= 1).sort((x, y) => weight[y] - weight[x])) {
+      if (pick.some((i) => hit(i, j) >= 0.45)) continue;
+      const answer = own.map((_s, i) => i).filter((i) => !pick.includes(i) && hit(i, j) >= 0.45).sort((x, y) => score[y] - score[x])[0];
+      if (answer === undefined) continue;
+      const needed = (i: number) => abusers[i].some((w) => pick.some((k) => k !== i && setters[k].includes(w))) ||
+        setters[i].some((w) => pick.some((k) => k !== i && abusers[k].includes(w)));
+      const drop = pick.filter((i) => !needed(i)).sort((x, y) => score[x] - score[y])[0];
+      if (drop !== undefined && score[answer] > score[drop] - 1) pick = pick.map((i) => (i === drop ? answer : i));
+    }
     const lead = (i: number) => {
       const mv = moves(i);
       let v = mine[i].stats.spe / 400;
@@ -228,7 +239,7 @@ export class HeuristicBot implements Bot {
     const mine = view.me.active;
     view.foe.active.forEach((f, fi) => {
       if (!f) return;
-      let best = { v: -1, hits: [] as number[], dmg: [0, 0], spread: false, fakeOut: false };
+      let best = { v: -1, move: '', hits: [] as number[], dmg: [0, 0], spread: false, fakeOut: false };
       for (const mv of f.moves) {
         const move = dex.moves.get(mv);
         if (move.category === 'Status' || willFail(mv, f, { ...view, me: view.foe, foe: view.me })) continue;
@@ -240,18 +251,18 @@ export class HeuristicBot implements Bot {
         const val = (i: number) => (mine[i] ? dmg[i] + (dmg[i] >= mine[i]!.hpPct ? 0.5 : 0) : 0);
         if (spread) {
           const v = val(0) + val(1);
-          if (v > best.v) best = { v, hits: [0, 1].filter((i) => mine[i]), dmg, spread: true, fakeOut: false };
+          if (v > best.v) best = { v, move: mv, hits: [0, 1].filter((i) => mine[i]), dmg, spread: true, fakeOut: false };
         } else {
           for (const i of [0, 1]) if (mine[i] && val(i) > best.v) {
             const d = [0, 0]; d[i] = dmg[i];
-            best = { v: val(i), hits: [i], dmg: d, spread: false, fakeOut: mv === 'fakeout' };
+            best = { v: val(i), move: mv, hits: [i], dmg: d, spread: false, fakeOut: mv === 'fakeout' };
           }
         }
       }
       if (best.v < 0) return;
       const fs = speed(f, view.foe.tailwind, view);
       const fast = mine.map((m) => (m ? (view.trickRoom ? fs < speed(m, view.me.tailwind, view) : fs > speed(m, view.me.tailwind, view)) : false));
-      out.push({ foe: fi, hits: best.hits, dmg: best.dmg, spread: best.spread, fakeOut: best.fakeOut, fast });
+      out.push({ foe: fi, move: best.move, hits: best.hits, dmg: best.dmg, spread: best.spread, fakeOut: best.fakeOut, fast });
     });
     return out;
   }
@@ -285,6 +296,10 @@ export class HeuristicBot implements Bot {
     const fastIncoming = intents.reduce((sum, it) => sum + (it.hits.includes(slot) && it.fast[slot] &&
       !(partner?.kind === 'redirect' && !it.spread) ? it.dmg[slot] : 0), 0);
     const diesFirst = fastIncoming >= me.hpPct;
+    // damage per turn the foes can keep doing to this Pokémon on later turns (no Fake Out / Follow Me help then)
+    const rawIncoming = this.foeIntents(view).reduce((sum, it) => sum + (it.hits.includes(slot) && !it.fakeOut ? it.dmg[slot] : 0), 0);
+    // turns it stays in to use a boost: this turn's hits first, then the steady rate
+    const turnsLeft = myIncoming >= me.hpPct ? 0 : 1 + Math.min(3, (me.hpPct - myIncoming) / Math.max(0.2, rawIncoming));
     const allyDanger = ally ? incoming(1 - slot) / Math.max(0.01, ally.hpPct) : 0;
     const threats = intents.filter((it) => it.hits.includes(slot) && it.dmg[slot] > 0.05);
     const myTeamSlow = view.me.all.filter((m) => !m.fainted).reduce((s, m) => s + m.stats.spe, 0) <
@@ -340,7 +355,7 @@ export class HeuristicBot implements Bot {
         return;
       }
       if (move.category === 'Status') {
-        this.statusMove(id, n, move, me, view, danger, myTeamSlow, threatOf, partner, consider);
+        this.statusMove(id, n, move, me, view, danger, myTeamSlow, threatOf, partner, consider, turnsLeft);
         return;
       }
 
@@ -362,6 +377,11 @@ export class HeuristicBot implements Bot {
         const exp = Math.min(avg(r), left);
         let v = accuracy * (exp + koChance * (0.15 + 0.3 * Math.min(1.5, threatOf[t])));
         if (diesFirst && move.priority <= 0) v *= 0.15;
+        // priority finishes a faster foe before it acts
+        if (move.priority > 0 && koChance > 0 && !outspeeds(f)) v += 0.35 * koChance * (1 + 0.3 * Math.min(1.5, threatOf[t]));
+        // Sucker Punch / Thunderclap fail when the target protects or does not attack
+        if (id === 'suckerpunch' || id === 'thunderclap') v *= f.moves.some((m) => PROTECT.has(m)) && !f.protectedLastTurn ? 0.5 : 0.75;
+        if (move.priority > 0 && ['queenlymajesty', 'dazzling', 'armortail'].includes(dex.toID(f.ability))) v = 0;
         return { v, dmg: Math.min(avg(r), f.hpPct) * accuracy };
       };
       let speedControl = 0;
@@ -397,22 +417,28 @@ export class HeuristicBot implements Bot {
       const tgt = NEEDS_TARGET.has(m.target) ? (m.target.startsWith('adjacentAlly') ? ` ${allyTarget}` : ` ${Math.max(0, foes.findIndex(Boolean)) + 1}`) : '';
       best = { choice: `move ${Math.max(0, i) + 1}${tgt}`, score: 0, kind: 'attack' };
     }
-    // switch out when staying does little and something on the bench does better (or we are about to faint for nothing)
-    if ((best.score < 0.1 || (danger >= 1 && best.kind !== 'protect' && best.score < 0.5)) && !a.trapped && !a.maybeTrapped) {
+    // switching is an option like any move: worth it when this Pokémon is in danger and a teammate takes the hit better
+    if (!a.trapped && !a.maybeTrapped) {
       const side = req.side.pokemon as AnyObject[];
       const options = side.map((_p, i) => i).filter((i) => !side[i].active && !side[i].condition.endsWith(' fnt') && !switchedTo.has(i));
-      const target = options.length ? this.bestSwitch(options, req, view) : -1;
-      if (target >= 0) {
-        const benchMon = this.monFor(req, view, target);
-        const benchBest = benchMon ? this.bestDamage(benchMon, view) : 0;
-        if (benchBest > Math.max(0.25, best.score * 2)) { switchedTo.add(target); return { choice: `switch ${target + 1}`, score: benchBest, kind: 'switch' }; }
-      }
+      const scored = options.map((i) => {
+        const mon = this.monFor(req, view, i);
+        if (!mon) return { i, s: -Infinity };
+        // the hits aimed at this slot land on the newcomer instead
+        const taken = intents.reduce((sum, it) => sum + (it.hits.includes(slot) ? Math.min(avg(estimateDamage(foes[it.foe]!, mon, it.move, view,
+          it.spread, view.me)), mon.hpPct) : 0), 0);
+        const saved = Math.min(1.5, danger) * Math.min(1, me.hpPct + 0.2);
+        const s = 0.9 * saved - 0.9 * taken / Math.max(0.05, mon.hpPct) * Math.min(1, mon.hpPct) + 0.3 * this.bestDamage(mon, view) - 0.25;
+        return { i, s };
+      }).sort((x, y) => y.s - x.s).slice(0, 2);
+      for (const o of scored) if (o.s > -Infinity) consider({ choice: `switch ${o.i + 1}`, score: o.s, kind: 'switch', target: o.i });
+      if (best.kind === 'switch' && best.target !== undefined) switchedTo.add(best.target);
     }
     return best;
   }
 
   private statusMove(id: string, n: number, move: AnyObject, me: MonView, view: BattleView, danger: number, myTeamSlow: boolean,
-    threatOf: number[], partner: SlotPlan | null, consider: (p: SlotPlan) => void) {
+    threatOf: number[], partner: SlotPlan | null, consider: (p: SlotPlan) => void, turnsLeft = 1) {
     const foes = view.foe.active;
     const safe = danger < 0.6 || partner?.kind === 'redirect' || partner?.kind === 'fakeout';
     if (id === 'tailwind') {
@@ -427,9 +453,19 @@ export class HeuristicBot implements Bot {
       return;
     }
     if (SETUP.has(id)) {
-      const boosts = (me.boosts.atk ?? 0) + (me.boosts.spa ?? 0) + (me.boosts.def ?? 0) + (me.boosts.spd ?? 0);
-      if (boosts >= 2 || !safe) return;
-      consider({ choice: `move ${n}`, score: partner?.kind === 'redirect' || partner?.kind === 'fakeout' ? 0.85 : 0.4, kind: 'setup' });
+      // worth it when the boost pays back over the turns this Pokémon will still be in: extra damage per turn x turns left,
+      // minus the attack given up now
+      const b = (dex.moves.get(id).boosts ?? {}) as Record<string, number>;
+      const offStat = me.stats.atk >= me.stats.spa ? 'atk' : 'spa';
+      const stage = me.boosts[offStat] ?? 0;
+      if (stage >= 4) return;
+      const gain = Math.max(b[offStat] ?? 0, id === 'bellydrum' ? 6 : 0) * 0.5 / (1 + Math.max(0, stage) * 0.5);
+      const speedUp = (b.spe ?? 0) > 0 && foes.some((f) => f && speed(f, view.foe.tailwind, view) > speed(me, view.me.tailwind, view)) ? 0.35 : 0;
+      const bulkUp = ((b.def ?? 0) + (b.spd ?? 0)) * 0.12;
+      const now = this.bestDamage(me, view);
+      const later = Math.max(0, turnsLeft - 1);
+      const score = now * gain * later + (speedUp + bulkUp) * Math.min(2, later) - (turnsLeft < 1 ? 1 : 0);
+      if (score > 0) consider({ choice: `move ${n}`, score, kind: 'setup' });
       return;
     }
     let s = 0.03;

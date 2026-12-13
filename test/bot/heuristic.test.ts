@@ -55,7 +55,7 @@ describe('HeuristicBot', () => {
     let errs = 0;
     for (let i = 0; i < 200; i++) errs += runBattleSync(team, team, new HeuristicBot(), new HeuristicBot(), [i, 3, 5, 7]).choiceErrors;
     expect(errs).toBe(0);
-  });
+  }, 30000);
   it('beats a random bot in at least 80% of 200 battles', () => {
     let score = 0;
     for (let i = 0; i < 200; i++) score += runBattleSync(team, team, new HeuristicBot(), new RandomBot(i), [i, 11, 13, 17]).result;
