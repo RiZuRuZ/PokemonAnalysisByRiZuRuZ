@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Champions Team Tuner</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script>document.documentElement.className = localStorage.getItem('theme') === 'light' ? 'light' : 'dark';</script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Champions Team Tuner</h1>
+      <p class="sub">VGC 2026 Reg M-D · Doubles · Bring 6, Pick 4</p>
+    </div>
+    <div class="row">
+      <span id="metaStatus" class="small muted">Loading opponents…</span>
+      <button id="themeBtn" class="btn pill" aria-label="Toggle dark mode"></button>
+    </div>
+  </header>
+
+  <div class="cols">
+    <section class="panel team">
+      <div class="spread">
+        <h2>Your team</h2>
+        <div class="row">
+          <button id="editPasteBtn" class="btn">Import from Showdown</button>
+          <button id="copyTeamBtn" class="btn">Copy team</button>
+        </div>
+      </div>
+      <div id="pasteBox" class="row" style="flex-direction:column;align-items:stretch" hidden>
+        <textarea id="pasteInput" aria-label="Team paste" placeholder="Paste your 6 Pokémon in Showdown format (export from Pokémon Showdown or Pokepaste)"></textarea>
+        <div class="row"><button id="loadTeamBtn" class="btn primary">Load team</button><button id="cancelPasteBtn" class="btn">Cancel</button></div>
+      </div>
+      <div id="teamErrors" class="errors" hidden></div>
+      <p class="small muted" style="margin:0" id="teamHint">Click a Pokémon to edit its set and choose what to lock</p>
+      <div id="teamGrid" class="grid6"></div>
+    </section>
+
+    <section class="panel meta">
+      <h2>Opponents (meta)</h2>
+      <div id="metaList" class="metalist"></div>
+      <div id="metaWarnings" class="warn" hidden></div>
+      <div class="row">
+        <button id="refreshMetaBtn" class="btn">Refresh from pokemon-zone</button>
+        <button id="addOppBtn" class="btn">+ Paste an opponent</button>
+      </div>
+      <div id="oppBox" class="row" style="flex-direction:column;align-items:stretch" hidden>
+        <textarea id="oppInput" aria-label="Opponent paste" placeholder="Paste an opponent team (6 Pokémon, Showdown format)"></textarea>
+        <label class="row small">Weight <input id="oppWeight" type="text" value="1.5" style="width:70px" aria-label="Opponent weight"></label>
+        <div class="row"><button id="oppAddBtn" class="btn primary">Add opponent</button><button id="oppCancelBtn" class="btn">Cancel</button></div>
+        <div id="oppErrors" class="errors" hidden></div>
+      </div>
+      <div class="field" style="border:0;padding:0">
+        <span class="label">Time budget</span>
+        <div id="budgetSeg" class="seg">
+          <button data-min="10">10 min</button><button data-min="30">30 min</button><button data-min="60">60 min</button>
+        </div>
+      </div>
+      <button id="startBtn" class="btn primary big">Start tuning</button>
+      <p class="small muted" style="margin:0">Win rates are estimates from bot-vs-bot simulations, not your real ladder win rate.</p>
+    </section>
+  </div>
+
+  <section id="progressPanel" class="panel" hidden>
+    <div class="spread"><h2 id="progressTitle">Tuning…</h2><span id="progressText" class="small muted"></span></div>
+    <div class="bar"><div id="progressBar"></div></div>
+    <div id="progressBest" class="small"></div>
+  </section>
+
+  <section id="resultsPanel" class="panel" hidden>
+    <div class="spread"><h2>Results</h2><span id="resultsSub" class="small muted"></span></div>
+    <p class="small muted" style="margin:0">Click a team to see it with the changes highlighted.</p>
+    <div style="overflow-x:auto"><table id="resultsTable"></table></div>
+    <div id="explainBox" class="row" style="flex-direction:column;align-items:flex-start;gap:6px;font-size:14px"></div>
+    <h3 style="margin:8px 0 0;font-size:16px">Win rate by opponent</h3>
+    <div style="overflow-x:auto"><table id="oppTable"></table></div>
+  </section>
+
+  <section class="panel">
+    <div class="spread"><h2>Saved teams</h2><span class="small muted">Stored on your computer · click to view or reuse</span></div>
+    <div id="savedList" class="row" style="flex-direction:column;align-items:stretch;gap:8px"></div>
+  </section>
+</div>
+
+<div id="editOverlay" class="overlay" hidden></div>
+<div id="viewOverlay" class="overlay" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
